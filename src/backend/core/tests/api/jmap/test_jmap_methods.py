@@ -2,7 +2,6 @@
 # pylint: disable=unused-argument
 
 import json
-import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from datetime import timezone as dt_timezone
@@ -49,6 +48,14 @@ class EmailSubmissionSet:
 
 
 @dataclass
+class Changes:
+    """Test helper for any /changes or /queryChanges method."""
+
+    jmap_method_name: str
+    since_state: str = "0"
+
+
+@dataclass
 class IdentityGet:
     """Test helper for Identity/get."""
 
@@ -56,83 +63,89 @@ class IdentityGet:
     ids: list[str] | None = None
 
 
+FOLDER_IDS = ["inbox", "drafts", "sent", "archive", "junk", "trash"]
+
+
+def add_message(mailbox, **kwargs):
+    """A message in a thread of its own, held by `mailbox`."""
+    thread = factories.ThreadFactory()
+    factories.ThreadAccessFactory(
+        mailbox=mailbox, thread=thread, role=enums.ThreadAccessRoleChoices.EDITOR
+    )
+    sender = factories.ContactFactory(mailbox=mailbox)
+    return factories.MessageFactory(thread=thread, sender=sender, **kwargs)
+
+
 class TestMailboxQuery:
     """Tests for Mailbox/query method."""
 
-    def test_mailbox_query_returns_accessible_mailboxes(self, jmap_client, mailbox):
-        """Test that Mailbox/query returns mailboxes the user has access to."""
+    def test_mailbox_query_lists_the_folders(self, jmap_client, mailbox):
+        """Each Messages folder is a Mailbox, its role as its id."""
         result = jmap_client.request(MailboxQuery())
 
-        assert str(mailbox.id) in result.ids
+        assert result.ids == FOLDER_IDS
 
-    def test_mailbox_query_filters_by_name(self, jmap_client, user):
-        """Test that Mailbox/query can filter by name."""
-        # Create mailboxes with specific names using unique domain
-        domain_name = f"filter-{uuid.uuid4().hex[:8]}.com"
-        domain = factories.MailDomainFactory(name=domain_name)
-        mailbox1 = factories.MailboxFactory(
-            local_part="inbox",
-            domain=domain,
-            users_read=[user],
-        )
-        factories.MailboxFactory(
-            local_part="other",
-            domain=domain,
-            users_read=[user],
-        )
+    def test_mailbox_query_filters_by_role(self, jmap_client, mailbox):
+        """Mailbox/query filters by role."""
+        result = jmap_client.request(MailboxQuery(filter={"role": "trash"}))
 
-        result = jmap_client.request(
-            MailboxQuery(filter={"name": f"inbox@{domain_name}"})
-        )
+        assert result.ids == ["trash"]
 
-        assert str(mailbox1.id) in result.ids
-        assert len(result.ids) == 1
+    def test_labels_are_mailboxes_nested_by_name(self, jmap_client, mailbox):
+        """A label is a Mailbox, a child of the label its name is under."""
+        projects = factories.LabelFactory(mailbox=mailbox, name="Work/Projects")
+        work = models.Label.objects.get(mailbox=mailbox, name="Work")
+        factories.LabelFactory(name="Elsewhere")  # another mailbox's
 
-    def test_mailbox_query_excludes_inaccessible_mailboxes(self, jmap_client, user):
-        """Test that Mailbox/query excludes mailboxes without access."""
-        # Create a mailbox the user can access
-        accessible = factories.MailboxFactory(users_read=[user])
-        # Create a mailbox the user cannot access
-        inaccessible = factories.MailboxFactory()
+        result = jmap_client.request(MailboxGet(ids=None))
 
-        result = jmap_client.request(MailboxQuery())
-
-        assert str(accessible.id) in result.ids
-        assert str(inaccessible.id) not in result.ids
+        labels = {m["id"]: m for m in result.list if m["role"] is None}
+        assert set(labels) == {str(work.id), str(projects.id)}
+        assert labels[str(work.id)]["parentId"] is None
+        assert labels[str(projects.id)]["name"] == "Projects"
+        assert labels[str(projects.id)]["parentId"] == str(work.id)
 
 
 class TestMailboxGet:
     """Tests for Mailbox/get method."""
 
-    def test_mailbox_get_returns_mailbox_details(self, jmap_client, mailbox):
-        """Test that Mailbox/get returns mailbox details."""
-        result = jmap_client.request(MailboxGet(ids=[str(mailbox.id)]))
-
-        assert len(result.list) == 1
-        mailbox_data = result.list[0]
-        assert mailbox_data["id"] == str(mailbox.id)
-        assert "name" in mailbox_data
-        assert "totalEmails" in mailbox_data
-        assert "unreadEmails" in mailbox_data
-
-    def test_mailbox_get_with_back_reference(self, jmap_client, user):
-        """Test that Mailbox/get works with back-references from Mailbox/query."""
-        mailbox = factories.MailboxFactory(
-            local_part="test", domain__name="backref-example.com", users_read=[user]
+    def test_mailbox_get_counts_the_folder(self, jmap_client, mailbox):
+        """A folder counts the account's messages its flags place in it."""
+        read = add_message(mailbox)
+        models.ThreadAccess.objects.filter(thread=read.thread).update(
+            read_at=read.created_at
         )
+        add_message(mailbox)
+        add_message(mailbox, is_archived=True)
 
+        result = jmap_client.request(MailboxGet(ids=["inbox", "archive"]))
+
+        counts = {m["id"]: (m["totalEmails"], m["unreadEmails"]) for m in result.list}
+        assert counts == {"inbox": (2, 1), "archive": (1, 1)}
+
+    def test_mailbox_get_with_back_reference(self, jmap_client, mailbox):
+        """Mailbox/get works with back-references from Mailbox/query."""
         results = jmap_client.request(
             [
-                MailboxQuery(filter={"name": "test@backref-example.com"}),
-                MailboxGet(ids=Ref("/ids")),  # References ids from previous method
+                MailboxQuery(filter={"role": "inbox"}),
+                MailboxGet(ids=Ref("/ids")),
             ]
         )
 
-        assert str(mailbox.id) in results[0].ids
-        assert len(results[1].list) == 1
-        assert results[1].list[0]["id"] == str(mailbox.id)
+        assert results[1].list[0]["role"] == "inbox"
+        assert results[1].list[0]["name"] == "Inbox"
 
-    def test_mailbox_get_returns_not_found(self, jmap_client):
+    def test_a_viewer_may_only_mark_mail(self, jmap_client, mailbox):
+        """A viewer may set seen and flagged, but not move or send mail."""
+        result = jmap_client.request(MailboxGet(ids=["inbox"]))
+
+        rights = result.list[0]["myRights"]
+        assert rights["maySetSeen"] is True
+        assert rights["maySetKeywords"] is True
+        assert rights["mayAddItems"] is False
+        assert rights["maySubmit"] is False
+
+    def test_mailbox_get_returns_not_found(self, jmap_client, mailbox):
         """Test that Mailbox/get returns notFound for non-existent IDs."""
         fake_id = "00000000-0000-0000-0000-000000000000"
 
@@ -140,6 +153,51 @@ class TestMailboxGet:
 
         assert len(result.list) == 0
         assert fake_id in result.not_found
+
+
+class TestAccounts:
+    """Each mailbox is an account of its own."""
+
+    def test_each_account_holds_its_mailboxs_mail(self, jmap_client, user):
+        """A call addresses one account and sees only that mailbox's mail."""
+        sales = factories.MailboxFactory(users_read=[user])
+        support = factories.MailboxFactory(users_read=[user])
+        sales_message = add_message(sales)
+        support_message = add_message(support)
+
+        sales_ids = jmap_client.for_account(str(sales.id)).request(EmailQuery()).ids
+        support_ids = jmap_client.for_account(str(support.id)).request(EmailQuery()).ids
+
+        assert sales_ids == [str(sales_message.id)]
+        assert support_ids == [str(support_message.id)]
+
+    def test_read_state_is_the_accounts_own(self, jmap_client, user):
+        """A thread both mailboxes hold is read in one, unread in the other."""
+        sales = factories.MailboxFactory(users_read=[user])
+        support = factories.MailboxFactory(users_read=[user])
+        message = add_message(sales)
+        factories.ThreadAccessFactory(mailbox=support, thread=message.thread)
+        models.ThreadAccess.objects.filter(mailbox=sales).update(
+            read_at=message.created_at
+        )
+
+        def seen(mailbox):
+            client = jmap_client.for_account(str(mailbox.id))
+            email = client.request(EmailGet(ids=[str(message.id)])).list[0]
+            return email["keywords"].get("$seen", False)
+
+        assert (seen(sales), seen(support)) == (True, False)
+
+    def test_an_inaccessible_account_is_not_found(self, jmap_client, mailbox):
+        """A mailbox the user cannot access is no account of theirs."""
+        other = factories.MailboxFactory()
+
+        result = jmap_client.for_account(str(other.id)).request(
+            EmailQuery(), raise_errors=False
+        )
+
+        assert result.method_name == "error"
+        assert result.data["type"] == "accountNotFound"
 
 
 class TestEmailQuery:
@@ -151,29 +209,47 @@ class TestEmailQuery:
 
         assert len(result.ids) > 0
 
-    def test_email_query_filters_by_mailbox(self, jmap_client, user):
-        """Test that Email/query filters by inMailbox."""
-        # Create two mailboxes with messages
-        mailbox1 = factories.MailboxFactory(users_read=[user])
-        mailbox2 = factories.MailboxFactory(users_read=[user])
+    def test_email_query_filters_by_folder_and_label(self, jmap_client, mailbox):
+        """inMailbox takes a folder, by its role, or a label."""
+        inbox = add_message(mailbox)
+        archived = add_message(mailbox, is_archived=True)
+        label = factories.LabelFactory(mailbox=mailbox, threads=[archived.thread])
 
-        thread1 = factories.ThreadFactory()
-        factories.ThreadAccessFactory(
-            mailbox=mailbox1, thread=thread1, role=enums.ThreadAccessRoleChoices.EDITOR
+        def query(mailbox_id):
+            return jmap_client.request(EmailQuery(filter={"inMailbox": mailbox_id})).ids
+
+        assert query("inbox") == [str(inbox.id)]
+        assert query("archive") == [str(archived.id)]
+        assert query(str(label.id)) == [str(archived.id)]
+        assert query("00000000-0000-0000-0000-000000000000") == []
+
+    def test_email_query_takes_filter_operators(self, jmap_client, mailbox):
+        """Conditions combine with OR, AND and NOT (RFC 8620 §5.5)."""
+        inbox = add_message(mailbox)
+        archived = add_message(mailbox, is_archived=True)
+        add_message(mailbox, is_trashed=True)
+
+        def query(filter_obj):
+            return set(jmap_client.request(EmailQuery(filter=filter_obj)).ids)
+
+        either = [{"inMailbox": "inbox"}, {"inMailbox": "archive"}]
+        assert query({"operator": "OR", "conditions": either}) == {
+            str(inbox.id),
+            str(archived.id),
+        }
+        assert query({"operator": "AND", "conditions": either}) == set()
+        assert query({"operator": "NOT", "conditions": [{"inMailbox": "trash"}]}) == {
+            str(inbox.id),
+            str(archived.id),
+        }
+
+    def test_email_query_refuses_an_unsupported_filter(self, jmap_client, mailbox):
+        """A condition the server cannot apply is an error, not ignored."""
+        result = jmap_client.request(
+            EmailQuery(filter={"text": "hello"}), raise_errors=False
         )
-        sender1 = factories.ContactFactory(mailbox=mailbox1)
-        msg1 = factories.MessageFactory(thread=thread1, sender=sender1)
 
-        thread2 = factories.ThreadFactory()
-        factories.ThreadAccessFactory(
-            mailbox=mailbox2, thread=thread2, role=enums.ThreadAccessRoleChoices.EDITOR
-        )
-        sender2 = factories.ContactFactory(mailbox=mailbox2)
-        factories.MessageFactory(thread=thread2, sender=sender2)
-
-        result = jmap_client.request(EmailQuery(filter={"inMailbox": str(mailbox1.id)}))
-
-        assert str(msg1.id) in result.ids
+        assert result.data["type"] == "unsupportedFilter"
 
     def test_email_query_with_collapse_threads(self, jmap_client, user):
         """Test that Email/query with collapseThreads returns one email per thread."""
@@ -256,6 +332,19 @@ class TestEmailGet:
         assert email["subject"] == "Test Email"
         assert email["from"][0]["email"] == "sender@test.com"
 
+    def test_email_get_lists_folders_and_labels(self, jmap_client, mailbox):
+        """mailboxIds holds the email's folder and its thread's labels."""
+        message = add_message(mailbox, is_sender=True, is_archived=True)
+        label = factories.LabelFactory(mailbox=mailbox, threads=[message.thread])
+
+        result = jmap_client.request(EmailGet(ids=[str(message.id)]))
+
+        assert result.list[0]["mailboxIds"] == {
+            "sent": True,
+            "archive": True,
+            str(label.id): True,
+        }
+
     def test_email_get_dates_are_utc_dates(self, jmap_client, user):
         """receivedAt is an RFC 8620 UTCDate: "Z", and no fraction when it is zero."""
         mailbox = factories.MailboxFactory(users_read=[user])
@@ -314,6 +403,36 @@ class TestEmailGet:
         assert keywords.get("$draft") is True
 
 
+class TestChanges:
+    """Messages keeps no change history: every /changes asks for a resync."""
+
+    @pytest.mark.parametrize(
+        "method",
+        [
+            "Mailbox/changes",
+            "Mailbox/queryChanges",
+            "Thread/changes",
+            "Email/changes",
+            "Email/queryChanges",
+            "Identity/changes",
+        ],
+    )
+    def test_changes_cannot_be_calculated(self, jmap_client, mailbox, method):
+        """The client is told to sync again from scratch (RFC 8620 §5.2, §5.6)."""
+        result = jmap_client.request(Changes(method), raise_errors=False)
+
+        assert result.method_name == "error"
+        assert result.data["type"] == "cannotCalculateChanges"
+
+    def test_changes_of_an_inaccessible_account(self, jmap_client, mailbox):
+        """An account the user cannot access is not found, as for any method."""
+        client = jmap_client.for_account(str(factories.MailboxFactory().id))
+
+        result = client.request(Changes("Email/changes"), raise_errors=False)
+
+        assert result.data["type"] == "accountNotFound"
+
+
 class TestThreadGet:
     """Tests for Thread/get method."""
 
@@ -347,7 +466,7 @@ class TestThreadGet:
         # Check order (oldest to newest)
         assert thread_data["emailIds"] == [str(msg1.id), str(msg2.id), str(msg3.id)]
 
-    def test_thread_get_returns_not_found(self, jmap_client):
+    def test_thread_get_returns_not_found(self, jmap_client, mailbox):
         """Test that Thread/get returns notFound for non-existent IDs."""
         fake_id = "00000000-0000-0000-0000-000000000000"
 
@@ -362,13 +481,13 @@ class TestEmailSet:
 
     def test_create_draft(self, jmap_client, user):
         """Test creating a draft email via Email/set."""
-        mailbox = factories.MailboxFactory(users_read=[user])
+        mailbox = factories.MailboxFactory(users_admin=[user])
 
         result = jmap_client.request(
             EmailSet(
                 create={
                     "draft1": {
-                        "mailboxIds": {str(mailbox.id): True},
+                        "mailboxIds": {"drafts": True},
                         "subject": "Test Draft",
                         "from": [
                             {
@@ -397,13 +516,13 @@ class TestEmailSet:
 
     def test_create_draft_with_html_body(self, jmap_client, user):
         """Test creating a draft with HTML body."""
-        mailbox = factories.MailboxFactory(users_read=[user])
+        factories.MailboxFactory(users_admin=[user])
 
         result = jmap_client.request(
             EmailSet(
                 create={
                     "draft1": {
-                        "mailboxIds": {str(mailbox.id): True},
+                        "mailboxIds": {"drafts": True},
                         "subject": "HTML Draft",
                         "to": [{"name": "Recipient", "email": "to@example.com"}],
                         "bodyValues": {
@@ -427,8 +546,9 @@ class TestEmailSet:
         assert blob_content["textBody"] == "Plain text body"
         assert blob_content["htmlBody"] == "<p>HTML body</p>"
 
-    def test_create_draft_missing_mailbox(self, jmap_client, user):
-        """Test creating a draft with a nonexistent mailbox returns error."""
+    def test_create_draft_outside_drafts(self, jmap_client, user):
+        """A new email is a draft: its mailboxIds must hold Drafts."""
+        factories.MailboxFactory(users_admin=[user])
         fake_id = "00000000-0000-0000-0000-000000000000"
 
         result = jmap_client.request(
@@ -443,11 +563,24 @@ class TestEmailSet:
             raise_errors=False,
         )
 
-        assert result.data["notCreated"] is not None
-        assert "draft1" in result.data["notCreated"]
+        assert result.data["notCreated"]["draft1"]["type"] == "invalidProperties"
+
+    def test_a_viewer_may_not_write_or_trash(self, jmap_client, mailbox):
+        """Drafts and the trash change the mailbox for everyone: viewers may not."""
+        message = add_message(mailbox)
+
+        result = jmap_client.request(
+            EmailSet(
+                create={"draft1": {"mailboxIds": {"drafts": True}}},
+                destroy=[str(message.id)],
+            )
+        )
+
+        assert result.data["notCreated"]["draft1"]["type"] == "forbidden"
+        assert result.data["notDestroyed"][str(message.id)]["type"] == "forbidden"
 
     def test_update_keywords(self, jmap_client, user):
-        """Test updating email keywords via Email/set."""
+        """A viewer may set $seen and $flagged: they are the account's own state."""
         mailbox = factories.MailboxFactory(users_read=[user])
         thread = factories.ThreadFactory()
         access = factories.ThreadAccessFactory(
@@ -497,7 +630,7 @@ class TestEmailSet:
 
     def test_destroy_email(self, jmap_client, user):
         """Test destroying (trashing) an email via Email/set."""
-        mailbox = factories.MailboxFactory(users_read=[user])
+        mailbox = factories.MailboxFactory(users_admin=[user])
         thread = factories.ThreadFactory()
         factories.ThreadAccessFactory(
             mailbox=mailbox, thread=thread, role=enums.ThreadAccessRoleChoices.EDITOR
@@ -513,7 +646,7 @@ class TestEmailSet:
         message.refresh_from_db()
         assert message.is_trashed is True
 
-    def test_update_unknown_email_is_not_found(self, jmap_client):
+    def test_update_unknown_email_is_not_found(self, jmap_client, mailbox):
         """Updating an email that does not exist is a notFound SetError."""
         fake_id = "00000000-0000-0000-0000-000000000000"
 
@@ -524,7 +657,7 @@ class TestEmailSet:
         assert result.data["notUpdated"][fake_id]["type"] == "notFound"
 
     @patch("core.api.jmap.methods.EmailSetMethod._create_email")
-    def test_unexpected_error_hides_details(self, mock_create, jmap_client):
+    def test_unexpected_error_hides_details(self, mock_create, jmap_client, mailbox):
         """An unexpected exception is a serverFail that does not expose its text."""
         mock_create.side_effect = RuntimeError("internal detail")
 
@@ -542,14 +675,14 @@ class TestEmailSubmission:
     @patch("core.api.jmap.methods.send_message_task")
     def test_submit_draft(self, mock_send_task, jmap_client, user):
         """Test submitting a draft for delivery."""
-        mailbox = factories.MailboxFactory(users_read=[user])
+        mailbox = factories.MailboxFactory(users_admin=[user])
 
         # First create a draft via Email/set
         create_result = jmap_client.request(
             EmailSet(
                 create={
                     "draft1": {
-                        "mailboxIds": {str(mailbox.id): True},
+                        "mailboxIds": {"drafts": True},
                         "subject": "Send Test",
                         "to": [{"name": "Recipient", "email": "to@example.com"}],
                         "bodyValues": {"1": {"value": "Message body"}},
@@ -586,7 +719,7 @@ class TestEmailSubmission:
 
     def test_submit_non_draft_fails(self, jmap_client, user):
         """Test that submitting a non-draft email fails."""
-        mailbox = factories.MailboxFactory(users_read=[user])
+        mailbox = factories.MailboxFactory(users_admin=[user])
         thread = factories.ThreadFactory()
         factories.ThreadAccessFactory(
             mailbox=mailbox, thread=thread, role=enums.ThreadAccessRoleChoices.EDITOR
@@ -611,14 +744,14 @@ class TestEmailSubmission:
 
     def test_submit_invalid_identity_fails(self, jmap_client, user):
         """Test that submitting with an invalid identity fails."""
-        mailbox = factories.MailboxFactory(users_read=[user])
+        factories.MailboxFactory(users_admin=[user])
 
         # Create a draft first
         create_result = jmap_client.request(
             EmailSet(
                 create={
                     "draft1": {
-                        "mailboxIds": {str(mailbox.id): True},
+                        "mailboxIds": {"drafts": True},
                         "subject": "Test",
                         "to": [{"name": "R", "email": "r@example.com"}],
                         "bodyValues": {"1": {"value": "body"}},
@@ -642,20 +775,33 @@ class TestEmailSubmission:
             raise_errors=False,
         )
 
-        assert result.data["notCreated"] is not None
-        assert "sub1" in result.data["notCreated"]
+        assert result.data["notCreated"]["sub1"]["type"] == "invalidProperties"
+
+    def test_a_viewer_may_not_send(self, jmap_client, mailbox):
+        """Sending as a mailbox needs the sender role on it."""
+        message = add_message(mailbox, is_draft=True)
+
+        result = jmap_client.request(
+            EmailSubmissionSet(
+                create={
+                    "sub1": {"emailId": str(message.id), "identityId": str(mailbox.id)}
+                }
+            )
+        )
+
+        assert result.data["notCreated"]["sub1"]["type"] == "forbidden"
 
     @patch("core.api.jmap.methods.send_message_task")
     def test_on_success_update_applies_only_its_own_patch(
         self, mock_send_task, jmap_client, user
     ):
         """onSuccessUpdateEmail applies the patch keyed by the submission's creation id."""
-        mailbox = factories.MailboxFactory(users_read=[user])
+        mailbox = factories.MailboxFactory(users_admin=[user])
         create_result = jmap_client.request(
             EmailSet(
                 create={
                     "draft1": {
-                        "mailboxIds": {str(mailbox.id): True},
+                        "mailboxIds": {"drafts": True},
                         "subject": "Test",
                         "to": [{"name": "R", "email": "r@example.com"}],
                         "bodyValues": {"1": {"value": "body"}},
@@ -692,7 +838,7 @@ class TestIdentityGet:
 
     def test_list_identities(self, jmap_client, user):
         """Test listing all identities."""
-        mailbox = factories.MailboxFactory(users_read=[user])
+        mailbox = factories.MailboxFactory(users_admin=[user])
 
         result = jmap_client.request(IdentityGet())
 
@@ -704,19 +850,24 @@ class TestIdentityGet:
         identity = next(i for i in result.list if i["id"] == str(mailbox.id))
         expected_email = f"{mailbox.local_part}@{mailbox.domain.name}"
         assert identity["email"] == expected_email
-        assert identity["name"] == expected_email
         assert identity["mayDelete"] is False
+
+    def test_a_viewer_has_no_identity(self, jmap_client, mailbox):
+        """Only a role that may send has the mailbox as an identity."""
+        result = jmap_client.request(IdentityGet())
+
+        assert result.list == []
 
     def test_filter_by_id(self, jmap_client, user):
         """Test getting a specific identity by ID."""
-        mailbox = factories.MailboxFactory(users_read=[user])
+        mailbox = factories.MailboxFactory(users_admin=[user])
 
         result = jmap_client.request(IdentityGet(ids=[str(mailbox.id)]))
 
         assert len(result.list) == 1
         assert result.list[0]["id"] == str(mailbox.id)
 
-    def test_identity_not_found(self, jmap_client, user):
+    def test_identity_not_found(self, jmap_client, mailbox):
         """Test that nonexistent identity IDs appear in notFound."""
         fake_id = "00000000-0000-0000-0000-000000000000"
 

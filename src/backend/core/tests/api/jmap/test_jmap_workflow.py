@@ -75,15 +75,14 @@ class TestRecentThreadsWorkflow:
         # Step 1: Find the inbox mailbox
         results = jmap_client.request(
             [
-                MailboxQuery(filter={"name": "inbox"}),
+                MailboxQuery(filter={"role": "inbox"}),
                 MailboxGet(ids=Ref("/ids")),
             ]
         )
 
-        assert len(results[0].ids) == 1
-        assert str(mailbox.id) in results[0].ids
+        assert results[0].ids == ["inbox"]
         inbox = results[1].list[0]
-        assert inbox["name"] == f"inbox@{domain_name}"
+        assert inbox["totalThreads"] == 3
 
         # Step 2: Query recent emails with collapseThreads
         results = jmap_client.request(
@@ -174,7 +173,7 @@ class TestRecentThreadsWorkflow:
         result = jmap_client.request(
             EmailQuery(
                 filter={
-                    "inMailbox": str(mailbox.id),
+                    "inMailbox": "inbox",
                     "after": seven_days_ago,
                 },
                 collapse_threads=True,
@@ -190,7 +189,7 @@ class TestRecentThreadsWorkflow:
     def test_workflow_empty_mailbox(self, jmap_client, user):
         """Test the workflow with an empty mailbox."""
         domain_name = f"empty-{uuid.uuid4().hex[:8]}.com"
-        mailbox = factories.MailboxFactory(
+        factories.MailboxFactory(
             local_part="empty",
             domain__name=domain_name,
             users_read=[user],
@@ -199,7 +198,7 @@ class TestRecentThreadsWorkflow:
         # Query emails in empty mailbox
         result = jmap_client.request(
             EmailQuery(
-                filter={"inMailbox": str(mailbox.id)},
+                filter={"inMailbox": "inbox"},
                 collapse_threads=True,
             )
         )
@@ -241,21 +240,15 @@ class TestRecentThreadsWorkflow:
         )
         factories.MessageFactory(thread=sent_thread, sender=sent_sender)
 
-        # Query all mailboxes
-        result = jmap_client.request(MailboxQuery())
+        # Each mailbox is an account, with an inbox of its own
+        accounts = jmap_client.get_session()["accounts"]
+        assert set(accounts) == {str(inbox.id), str(sent.id)}
 
-        # Should find both mailboxes
-        assert len(result.ids) == 2
-        assert str(inbox.id) in result.ids
-        assert str(sent.id) in result.ids
-
-        # Query emails in inbox only
-        inbox_result = jmap_client.request(
-            EmailQuery(filter={"inMailbox": str(inbox.id)})
-        )
-
-        # Should only get inbox emails
-        assert len(inbox_result.ids) == 1
+        for mailbox in (inbox, sent):
+            result = jmap_client.for_account(str(mailbox.id)).request(
+                EmailQuery(filter={"inMailbox": "inbox"})
+            )
+            assert len(result.ids) == 1
 
 
 class TestSendWorkflow:
@@ -270,7 +263,7 @@ class TestSendWorkflow:
         3. EmailSubmission/set create - submit for delivery
         4. Verify message is no longer a draft
         """
-        mailbox = factories.MailboxFactory(users_read=[user])
+        mailbox = factories.MailboxFactory(users_admin=[user])
 
         # Step 1: Get identities
         identity_result = jmap_client.request(IdentityGet())
@@ -285,7 +278,7 @@ class TestSendWorkflow:
             EmailSet(
                 create={
                     "draft1": {
-                        "mailboxIds": {identity_id: True},
+                        "mailboxIds": {"drafts": True},
                         "subject": "Workflow Test Email",
                         "from": [{"name": "Me", "email": sender_email}],
                         "to": [{"name": "Recipient", "email": "recipient@example.com"}],

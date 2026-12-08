@@ -48,7 +48,8 @@ def test_download_returns_the_raw_source(api_client, user, message):
     """A message's blobId downloads its RFC 5322 bytes, as the asked type."""
     api_client.force_authenticate(user=user)
 
-    response = api_client.get(download_url(user.id, message.blob_id))
+    account_id = message.thread.accesses.get().mailbox_id
+    response = api_client.get(download_url(account_id, message.blob_id))
 
     assert response.status_code == 200
     assert response.content == RAW
@@ -56,20 +57,22 @@ def test_download_returns_the_raw_source(api_client, user, message):
     assert "message.eml" in response["Content-Disposition"]
 
 
-def test_download_of_another_users_blob_is_not_found(api_client, message):
-    """A blob in a mailbox the user cannot read is not found."""
-    other = factories.UserFactory()
-    api_client.force_authenticate(user=other)
+def test_download_of_another_accounts_blob_is_not_found(api_client, user, message):
+    """A blob is downloaded from the account that holds it, and no other."""
+    other = factories.MailboxFactory(users_read=[user])
+    api_client.force_authenticate(user=user)
 
     response = api_client.get(download_url(other.id, message.blob_id))
 
     assert response.status_code == 404
 
 
-def test_download_for_another_account_is_not_found(api_client, user, message):
-    """The accountId must be the user's own."""
-    api_client.force_authenticate(user=user)
+def test_download_from_an_inaccessible_account_is_not_found(api_client, message):
+    """The accountId must be a mailbox the user can access."""
+    other = factories.UserFactory()
+    api_client.force_authenticate(user=other)
+    account_id = message.thread.accesses.get().mailbox_id
 
-    response = api_client.get(download_url(factories.UserFactory().id, message.blob_id))
+    response = api_client.get(download_url(account_id, message.blob_id))
 
     assert response.status_code == 404

@@ -70,7 +70,7 @@ class JMAPTestClient:
     while still using Django's test client for actual HTTP requests.
     """
 
-    def __init__(self, api_client: APIClient, user, account_id: str):
+    def __init__(self, api_client: APIClient, user, account_id: str | None = None):
         self.api_client = api_client
         self.user = user
         self.account_id = account_id
@@ -80,6 +80,10 @@ class JMAPTestClient:
 
         # Authenticate the client
         self.api_client.force_authenticate(user=user)
+
+    def for_account(self, account_id: str) -> "JMAPTestClient":
+        """A client whose calls address `account_id`."""
+        return JMAPTestClient(self.api_client, self.user, account_id)
 
     def get_session(self):
         """Get the JMAP session."""
@@ -208,9 +212,11 @@ class JMAPTestClient:
         # Process Ref objects in the data and convert to JMAP back-reference format
         data = self._process_refs(data, call_index)
 
-        # Always add accountId
+        # Always add accountId: the given one, or the session's primary account
         if "accountId" not in data:
-            data["accountId"] = self.account_id
+            data["accountId"] = self.account_id or self.get_session()[
+                "primaryAccounts"
+            ].get("urn:ietf:params:jmap:mail")
 
         return data
 
@@ -325,4 +331,4 @@ class JMAPTestError(Exception):
 @pytest.fixture
 def jmap_client(api_client, user):
     """Create a JMAP test client for the user."""
-    return JMAPTestClient(api_client, user, str(user.id))
+    return JMAPTestClient(api_client, user)

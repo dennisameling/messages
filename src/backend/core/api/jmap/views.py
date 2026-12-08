@@ -1,8 +1,6 @@
 """JMAP API views."""
 
 import logging
-from datetime import datetime
-from datetime import timezone as dt_timezone
 from urllib.parse import urlencode, urlparse
 
 from django.conf import settings
@@ -14,12 +12,18 @@ from rest_framework.parsers import JSONParser
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from core import models
 from core.api.permissions import IsAuthenticated
 
-from .errors import (
-    JMAPError,
+from . import folders
+from .accounts import (
+    MAIL,
+    SUBMISSION,
+    get_account,
+    primary_accounts,
+    session_state,
+    user_accounts,
 )
+from .errors import AccountNotFoundError, JMAPError
 from .methods import JMAPContext, MethodRegistry, resolve_args
 
 logger = logging.getLogger(__name__)
@@ -37,23 +41,8 @@ JMAP_CAPABILITIES = {
         "maxObjectsInSet": 500,
         "collationAlgorithms": ["i;ascii-casemap", "i;octet"],
     },
-    "urn:ietf:params:jmap:mail": {},
-    "urn:ietf:params:jmap:submission": {},
-}
-
-ACCOUNT_CAPABILITIES = {
-    "urn:ietf:params:jmap:mail": {
-        "maxMailboxesPerEmail": None,
-        "maxMailboxDepth": None,
-        "maxSizeMailboxName": 255,
-        "maxSizeAttachmentsPerEmail": 50000000,
-        "emailQuerySortOptions": ["receivedAt", "sentAt", "size", "subject"],
-        "mayCreateTopLevelMailbox": True,
-    },
-    "urn:ietf:params:jmap:submission": {
-        "maxDelayedSend": 0,
-        "submissionExtensions": {},
-    },
+    MAIL: {},
+    SUBMISSION: {},
 }
 
 
@@ -67,52 +56,25 @@ class JMAPSessionView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        """Return the JMAP session object."""
+        """Return the JMAP session object: an account per accessible mailbox."""
         user = request.user
-
-        # Get user's accessible mailboxes for account info
-        mailboxes = models.Mailbox.objects.filter(accesses__user=user).select_related(
-            "domain"
-        )
-
-        # Use the first mailbox email as the account name, or user email
-        primary_email = None
-        for mailbox in mailboxes[:1]:
-            primary_email = f"{mailbox.local_part}@{mailbox.domain.name}"
-            break
-
-        if not primary_email:
-            primary_email = user.email or str(user.id)
-
-        # Build account
-        account_id = str(user.id)
-        accounts = {
-            account_id: {
-                "name": primary_email,
-                "isPersonal": True,
-                "isReadOnly": False,
-                "accountCapabilities": ACCOUNT_CAPABILITIES,
-            }
-        }
+        accounts = user_accounts(user)
 
         # Build the base URL for API endpoints
         base_url = request.build_absolute_uri(f"/api/{settings.API_VERSION}/jmap/")
 
         session = {
             "capabilities": JMAP_CAPABILITIES,
-            "accounts": accounts,
-            "primaryAccounts": {
-                "urn:ietf:params:jmap:mail": account_id,
-                "urn:ietf:params:jmap:submission": account_id,
-            },
-            "username": primary_email,
+            "accounts": {account.id: account.to_session(user) for account in accounts},
+            "primaryAccounts": primary_accounts(user, accounts),
+            "username": user.email or str(user.id),
             "apiUrl": base_url,
             "downloadUrl": (
                 f"{base_url}download/{{accountId}}/{{blobId}}/{{name}}?accept={{type}}"
             ),
             "uploadUrl": f"{base_url}upload/{{accountId}}/",
             "eventSourceUrl": f"{base_url}eventsource/?types={{types}}&closeafter={{closeafter}}&ping={{ping}}",
-            "state": datetime.now(dt_timezone.utc).isoformat(),
+            "state": session_state(accounts),
         }
 
         return Response(session)
@@ -129,13 +91,13 @@ class JMAPDownloadView(APIView):
 
     def get(self, request, account_id, blob_id, name):
         """Return the blob's bytes as the type the client asked for."""
-        if account_id != str(request.user.id):
-            raise Http404
+        try:
+            account = get_account(request.user, account_id)
+        except AccountNotFoundError as e:
+            raise Http404 from e
         message = (
-            models.Message.objects.filter(
-                blob_id=blob_id,
-                thread__accesses__mailbox__accesses__user=request.user,
-            )
+            folders.account_messages(account)
+            .filter(blob_id=blob_id)
             .select_related("blob")
             .first()
         )
@@ -300,7 +262,7 @@ class JMAPAPIView(APIView):
 
         response = {
             "methodResponses": method_responses,
-            "sessionState": datetime.now(dt_timezone.utc).isoformat(),
+            "sessionState": session_state(user_accounts(request.user)),
         }
 
         return Response(response)

@@ -69,3 +69,21 @@ class ServerFailError(JMAPError):
     """An unexpected server error occurred."""
 
     error_type = "serverFail"
+
+
+class UnsupportedFilterError(JMAPError):
+    """The filter is not one the server can process."""
+
+    error_type = "unsupportedFilter"
+
+
+class InvalidPropertiesError(JMAPError):
+    """A record to create or update has an invalid or forbidden property."""
+
+    error_type = "invalidProperties"
+
+
+class CannotCalculateChangesError(JMAPError):
+    """The server cannot calculate the changes since the given state."""
+
+    error_type = "cannotCalculateChanges"
