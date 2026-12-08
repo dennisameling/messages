@@ -42,6 +42,12 @@
 			header_up X-Forwarded-For {client_ip}
 		}
 
+		# JMAP session discovery (RFC 8620 §2.2), served by Django
+		reverse_proxy /.well-known/jmap {$MESSAGES_FRONTEND_BACKEND_SERVER:localhost:8000} {
+			header_up X-Forwarded-Proto https
+			header_up X-Forwarded-For {client_ip}
+		}
+
 		# Django admin IP allowlist. The default allows all (no filtering).
 		# client_ip uses X-Forwarded-For only from the proxies listed in
 		# MESSAGES_FRONTEND_TRUSTED_PROXIES.

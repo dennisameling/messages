@@ -1,7 +1,4 @@
-"""End-to-end workflow tests for JMAP API using jmapc library.
-
-These tests replicate the workflow from jmapc's recent_threads.py example.
-"""
+"""End-to-end workflow tests for the JMAP API."""
 
 import uuid
 from datetime import timedelta
@@ -10,27 +7,14 @@ from unittest.mock import patch
 from django.utils import timezone
 
 import pytest
-from jmapc import Ref
-from jmapc.methods import (
-    EmailGet,
-    EmailQuery,
-    MailboxGet,
-    MailboxQuery,
-    ThreadGet,
-)
 
 from core import enums, factories, models
-from core.tests.api.jmap.test_jmap_methods import (
-    EmailSet,
-    EmailSubmissionSet,
-    IdentityGet,
-)
 
 pytestmark = pytest.mark.django_db
 
 
 class TestRecentThreadsWorkflow:
-    """Tests for the 'read recent threads' workflow from jmapc example."""
+    """Tests for the 'read recent threads' workflow."""
 
     def test_recent_threads_full_workflow(self, jmap_client, user):
         """
@@ -75,8 +59,17 @@ class TestRecentThreadsWorkflow:
         # Step 1: Find the inbox mailbox
         results = jmap_client.request(
             [
-                MailboxQuery(filter={"role": "inbox"}),
-                MailboxGet(ids=Ref("/ids")),
+                ("Mailbox/query", {"filter": {"role": "inbox"}}),
+                (
+                    "Mailbox/get",
+                    {
+                        "#ids": {
+                            "resultOf": "0",
+                            "name": "Mailbox/query",
+                            "path": "/ids",
+                        }
+                    },
+                ),
             ]
         )
 
@@ -87,15 +80,25 @@ class TestRecentThreadsWorkflow:
         # Step 2: Query recent emails with collapseThreads
         results = jmap_client.request(
             [
-                EmailQuery(
-                    filter={"inMailbox": inbox["id"]},
-                    sort=[{"property": "receivedAt", "isAscending": False}],
-                    collapse_threads=True,
-                    limit=5,
+                (
+                    "Email/query",
+                    {
+                        "filter": {"inMailbox": inbox["id"]},
+                        "sort": [{"property": "receivedAt", "isAscending": False}],
+                        "collapseThreads": True,
+                        "limit": 5,
+                    },
                 ),
-                EmailGet(
-                    ids=Ref("/ids"),
-                    properties=["threadId", "subject", "from", "receivedAt"],
+                (
+                    "Email/get",
+                    {
+                        "#ids": {
+                            "resultOf": "0",
+                            "name": "Email/query",
+                            "path": "/ids",
+                        },
+                        "properties": ["threadId", "subject", "from", "receivedAt"],
+                    },
                 ),
             ]
         )
@@ -116,7 +119,7 @@ class TestRecentThreadsWorkflow:
 
         # Step 3: Get thread details
         thread_ids = [email["threadId"] for email in emails]
-        results = jmap_client.request(ThreadGet(ids=thread_ids))
+        results = jmap_client.request(("Thread/get", {"ids": thread_ids}))
 
         assert len(results.list) == 3
         for thread in results.list:
@@ -125,7 +128,7 @@ class TestRecentThreadsWorkflow:
             assert len(thread["emailIds"]) == 2  # Each thread has 2 messages
 
     def test_workflow_with_date_filter(self, jmap_client, user):
-        """Test the workflow with a date filter (like 7 days in jmapc example)."""
+        """Test the workflow with a date filter."""
         domain_name = f"datefilter-{uuid.uuid4().hex[:8]}.com"
         mailbox = factories.MailboxFactory(
             local_part="inbox",
@@ -168,15 +171,20 @@ class TestRecentThreadsWorkflow:
         )
 
         # Query emails from last 7 days
-        seven_days_ago = (timezone.now() - timedelta(days=7)).isoformat()
+        seven_days_ago = (timezone.now() - timedelta(days=7)).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
 
         result = jmap_client.request(
-            EmailQuery(
-                filter={
-                    "inMailbox": "inbox",
-                    "after": seven_days_ago,
+            (
+                "Email/query",
+                {
+                    "filter": {
+                        "inMailbox": "inbox",
+                        "after": seven_days_ago,
+                    },
+                    "collapseThreads": True,
                 },
-                collapse_threads=True,
             )
         )
 
@@ -197,10 +205,7 @@ class TestRecentThreadsWorkflow:
 
         # Query emails in empty mailbox
         result = jmap_client.request(
-            EmailQuery(
-                filter={"inMailbox": "inbox"},
-                collapse_threads=True,
-            )
+            ("Email/query", {"filter": {"inMailbox": "inbox"}, "collapseThreads": True})
         )
 
         assert len(result.ids) == 0
@@ -246,7 +251,7 @@ class TestRecentThreadsWorkflow:
 
         for mailbox in (inbox, sent):
             result = jmap_client.for_account(str(mailbox.id)).request(
-                EmailQuery(filter={"inMailbox": "inbox"})
+                ("Email/query", {"filter": {"inMailbox": "inbox"}})
             )
             assert len(result.ids) == 1
 
@@ -254,7 +259,7 @@ class TestRecentThreadsWorkflow:
 class TestSendWorkflow:
     """Tests for the full message sending workflow."""
 
-    @patch("core.api.jmap.methods.send_message_task")
+    @patch("core.api.jmap.sets.send_message_task")
     def test_full_send_workflow(self, mock_send_task, jmap_client, user):
         """
         Test the complete send workflow:
@@ -266,7 +271,7 @@ class TestSendWorkflow:
         mailbox = factories.MailboxFactory(users_admin=[user])
 
         # Step 1: Get identities
-        identity_result = jmap_client.request(IdentityGet())
+        identity_result = jmap_client.request(("Identity/get", {}))
 
         assert len(identity_result.list) >= 1
         identity = next(i for i in identity_result.list if i["id"] == str(mailbox.id))
@@ -275,22 +280,29 @@ class TestSendWorkflow:
 
         # Step 2: Create a draft
         create_result = jmap_client.request(
-            EmailSet(
-                create={
-                    "draft1": {
-                        "mailboxIds": {"drafts": True},
-                        "subject": "Workflow Test Email",
-                        "from": [{"name": "Me", "email": sender_email}],
-                        "to": [{"name": "Recipient", "email": "recipient@example.com"}],
-                        "bodyValues": {
-                            "text": {"value": "Hello from the workflow test!"},
-                            "html": {"value": "<p>Hello from the workflow test!</p>"},
-                        },
-                        "textBody": [{"partId": "text", "type": "text/plain"}],
-                        "htmlBody": [{"partId": "html", "type": "text/html"}],
-                        "keywords": {"$draft": True},
+            (
+                "Email/set",
+                {
+                    "create": {
+                        "draft1": {
+                            "mailboxIds": {"drafts": True},
+                            "subject": "Workflow Test Email",
+                            "from": [{"name": "Me", "email": sender_email}],
+                            "to": [
+                                {"name": "Recipient", "email": "recipient@example.com"}
+                            ],
+                            "bodyValues": {
+                                "text": {"value": "Hello from the workflow test!"},
+                                "html": {
+                                    "value": "<p>Hello from the workflow test!</p>"
+                                },
+                            },
+                            "textBody": [{"partId": "text", "type": "text/plain"}],
+                            "htmlBody": [{"partId": "html", "type": "text/html"}],
+                            "keywords": {"$draft": True},
+                        }
                     }
-                }
+                },
             )
         )
 
@@ -306,13 +318,16 @@ class TestSendWorkflow:
 
         # Step 3: Submit for delivery
         submit_result = jmap_client.request(
-            EmailSubmissionSet(
-                create={
-                    "sub1": {
-                        "emailId": email_id,
-                        "identityId": identity_id,
+            (
+                "EmailSubmission/set",
+                {
+                    "create": {
+                        "sub1": {
+                            "emailId": email_id,
+                            "identityId": identity_id,
+                        }
                     }
-                }
+                },
             )
         )
 

@@ -1,17 +1,18 @@
 """JMAP API views."""
 
 import logging
-from urllib.parse import urlencode, urlparse
 
 from django.conf import settings
-from django.http import Http404, HttpResponse, HttpResponseRedirect
+from django.db import transaction
+from django.http import Http404, HttpResponse
 from django.utils.http import content_disposition_header
-from django.views import View
 
 from rest_framework.parsers import JSONParser
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+# Registers Email/set and EmailSubmission/set
+import core.api.jmap.sets  # noqa: F401  # pylint: disable=unused-import
 from core.api.permissions import IsAuthenticated
 
 from . import folders
@@ -24,9 +25,12 @@ from .accounts import (
     user_accounts,
 )
 from .errors import AccountNotFoundError, JMAPError
-from .methods import JMAPContext, MethodRegistry, resolve_args
+from .methods import MAX_OBJECTS, JMAPContext, MethodRegistry, resolve_args
 
 logger = logging.getLogger(__name__)
+
+# The largest request body the API endpoint accepts, in octets
+MAX_SIZE_REQUEST = 10_000_000
 
 # JMAP capabilities we support. The mail and submission capabilities carry their
 # properties per account (RFC 8621 §1.3, §7), so the session lists them empty.
@@ -34,16 +38,34 @@ JMAP_CAPABILITIES = {
     "urn:ietf:params:jmap:core": {
         "maxSizeUpload": 50000000,
         "maxConcurrentUpload": 4,
-        "maxSizeRequest": 10000000,
+        "maxSizeRequest": MAX_SIZE_REQUEST,
         "maxConcurrentRequests": 4,
         "maxCallsInRequest": 16,
-        "maxObjectsInGet": 500,
-        "maxObjectsInSet": 500,
+        "maxObjectsInGet": MAX_OBJECTS,
+        "maxObjectsInSet": MAX_OBJECTS,
         "collationAlgorithms": ["i;ascii-casemap", "i;octet"],
     },
     MAIL: {},
     SUBMISSION: {},
 }
+
+
+def _is_invocation(call) -> bool:
+    """Whether a method call is an Invocation: [name, arguments, call id]."""
+    return (
+        isinstance(call, list)
+        and len(call) == 3
+        and isinstance(call[0], str)
+        and isinstance(call[1], dict)
+        and isinstance(call[2], str)
+    )
+
+
+def _is_id_map(value) -> bool:
+    """Whether a createdIds argument maps creation ids to ids, all strings."""
+    return isinstance(value, dict) and all(
+        isinstance(key, str) and isinstance(item, str) for key, item in value.items()
+    )
 
 
 class JMAPSessionView(APIView):
@@ -113,56 +135,6 @@ class JMAPDownloadView(APIView):
         )
 
 
-class JMAPOIDCLoginView(View):
-    """
-    OIDC login helper for the JMAP demo webmail.
-
-    Initiates the existing backend OIDC flow and redirects back to
-    the demo with the access token in the URL fragment.
-
-    GET /api/v1.0/jmap/oidc-login?redirect_uri=<demo_url>
-    """
-
-    def get(self, request):
-        """Start or finish the OIDC flow, then redirect with the access token."""
-        redirect_uri = request.GET.get("redirect_uri", "")
-
-        # Store redirect_uri in session on first visit
-        if redirect_uri:
-            # Validate redirect_uri to prevent open redirects
-            parsed = urlparse(redirect_uri)
-            if not parsed.scheme or not parsed.netloc:
-                return HttpResponse("Invalid redirect_uri", status=400)
-            request.session["jmap_oidc_redirect_uri"] = redirect_uri
-
-        if not request.user.is_authenticated:
-            # Redirect to the existing OIDC login flow,
-            # with next= pointing back here after authentication
-            next_url = f"/api/{settings.API_VERSION}/jmap/oidc-login"
-            authenticate_url = f"/api/{settings.API_VERSION}/authenticate/?{urlencode({'next': next_url})}"
-            return HttpResponseRedirect(authenticate_url)
-
-        # User is authenticated — retrieve the access token from session
-        stored_redirect = request.session.pop("jmap_oidc_redirect_uri", "")
-        access_token = request.session.get("oidc_access_token", "")
-
-        if not stored_redirect:
-            return HttpResponse(
-                "Missing redirect_uri. Start the flow with ?redirect_uri=<url>",
-                status=400,
-            )
-
-        if not access_token:
-            return HttpResponse(
-                "No OIDC access token in session. "
-                "Ensure OIDC_STORE_ACCESS_TOKEN=True is set.",
-                status=500,
-            )
-
-        # Redirect back to the demo with the token in the URL fragment
-        return HttpResponseRedirect(f"{stored_redirect}#access_token={access_token}")
-
-
 class JMAPAPIView(APIView):
     """
     JMAP API endpoint for method calls.
@@ -175,23 +147,35 @@ class JMAPAPIView(APIView):
 
     def post(self, request):
         """Process JMAP method calls."""
+        try:
+            length = int(request.META.get("CONTENT_LENGTH") or 0)
+        except ValueError:
+            length = 0
+        if length > MAX_SIZE_REQUEST:
+            return Response(
+                {"type": "urn:ietf:params:jmap:error:limit", "limit": "maxSizeRequest"},
+                status=400,
+            )
         data = request.data
+        not_request = Response(
+            {"type": "urn:ietf:params:jmap:error:notRequest"}, status=400
+        )
 
-        # Validate request structure
+        # A Request (RFC 8620 §3.3): "using" and "methodCalls" are required,
+        # each call is [name, arguments, call id]
         if not isinstance(data, dict):
-            return Response(
-                {"type": "urn:ietf:params:jmap:error:notRequest"},
-                status=400,
-            )
-
-        using = data.get("using", [])
-        method_calls = data.get("methodCalls", [])
-
-        if not isinstance(using, list) or not isinstance(method_calls, list):
-            return Response(
-                {"type": "urn:ietf:params:jmap:error:notRequest"},
-                status=400,
-            )
+            return not_request
+        using = data.get("using")
+        method_calls = data.get("methodCalls")
+        created_ids = data.get("createdIds")
+        if (
+            not isinstance(using, list)
+            or not all(isinstance(capability, str) for capability in using)
+            or not isinstance(method_calls, list)
+            or not all(_is_invocation(call) for call in method_calls)
+            or not (created_ids is None or _is_id_map(created_ids))
+        ):
+            return not_request
 
         # Validate capabilities
         for capability in using:
@@ -204,27 +188,23 @@ class JMAPAPIView(APIView):
                     status=400,
                 )
 
+        max_calls = JMAP_CAPABILITIES["urn:ietf:params:jmap:core"]["maxCallsInRequest"]
+        if len(method_calls) > max_calls:
+            return Response(
+                {
+                    "type": "urn:ietf:params:jmap:error:limit",
+                    "limit": "maxCallsInRequest",
+                },
+                status=400,
+            )
+
         # Process method calls
         method_responses = []
-        results_by_call_id = {}
-        context = JMAPContext(request.user, results_by_call_id)
+        context = JMAPContext(request.user, created_ids)
 
-        for call in method_calls:
-            if not isinstance(call, list) or len(call) != 3:
-                method_responses.append(
-                    [
-                        "error",
-                        {
-                            "type": "invalidArguments",
-                            "description": "Method call must be [name, args, callId]",
-                        },
-                        call[2] if len(call) > 2 else "unknown",
-                    ]
-                )
-                continue
-
-            method_name, args, call_id = call
-
+        for method_name, args, call_id in method_calls:
+            # A method rolled back created nothing: forget the ids it recorded
+            created_before = dict(context.created_ids)
             try:
                 # Resolve back-references in arguments
                 resolved_args = resolve_args(args, context)
@@ -233,13 +213,13 @@ class JMAPAPIView(APIView):
                 context.current_call_id = call_id
                 context.implicit_responses = []
 
-                # Get and execute the method handler
-                handler_class = MethodRegistry.get_handler(method_name)
-                handler = handler_class(context)
-                result = handler.execute(resolved_args)
+                handler = MethodRegistry.get_handler(method_name)(context)
+                # A method that fails unexpectedly leaves nothing behind
+                with transaction.atomic():
+                    result = handler.execute(resolved_args)
 
                 # Store result for back-references
-                results_by_call_id[call_id] = result
+                context.results_by_call_id[call_id] = (method_name, result)
 
                 method_responses.append([method_name, result, call_id])
 
@@ -248,8 +228,10 @@ class JMAPAPIView(APIView):
                     method_responses.append(implicit)
 
             except JMAPError as e:
+                context.created_ids = created_before
                 method_responses.append(e.to_response(call_id))
             except Exception:  # pylint: disable=broad-exception-caught
+                context.created_ids = created_before
                 # Log unexpected errors, but don't expose their details
                 logger.exception("Unexpected error in JMAP method %s", method_name)
                 method_responses.append(
@@ -264,5 +246,7 @@ class JMAPAPIView(APIView):
             "methodResponses": method_responses,
             "sessionState": session_state(user_accounts(request.user)),
         }
+        if created_ids is not None:
+            response["createdIds"] = context.created_ids
 
         return Response(response)
