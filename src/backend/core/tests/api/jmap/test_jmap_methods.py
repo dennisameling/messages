@@ -1,66 +1,18 @@
-"""Tests for JMAP methods using jmapc library."""
+"""Tests for the JMAP methods."""
 # pylint: disable=unused-argument
 
 import json
-from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from datetime import timezone as dt_timezone
-from typing import Any
 from unittest.mock import patch
 
 from django.utils import timezone
 
 import pytest
-from jmapc import Ref
-from jmapc.methods import (
-    EmailGet,
-    EmailQuery,
-    MailboxGet,
-    MailboxQuery,
-    ThreadGet,
-)
 
 from core import enums, factories, models
 
 pytestmark = pytest.mark.django_db
-
-
-# ---------- Helper method classes for testing new JMAP methods ----------
-
-
-@dataclass
-class EmailSet:
-    """Test helper for Email/set."""
-
-    jmap_method_name: str = field(default="Email/set", init=False, repr=False)
-    create: dict[str, Any] | None = None
-    update: dict[str, Any] | None = None
-    destroy: list[str] | None = None
-
-
-@dataclass
-class EmailSubmissionSet:
-    """Test helper for EmailSubmission/set."""
-
-    jmap_method_name: str = field(default="EmailSubmission/set", init=False, repr=False)
-    create: dict[str, Any] | None = None
-    on_success_update_email: dict[str, Any] | None = None
-
-
-@dataclass
-class Changes:
-    """Test helper for any /changes or /queryChanges method."""
-
-    jmap_method_name: str
-    since_state: str = "0"
-
-
-@dataclass
-class IdentityGet:
-    """Test helper for Identity/get."""
-
-    jmap_method_name: str = field(default="Identity/get", init=False, repr=False)
-    ids: list[str] | None = None
 
 
 FOLDER_IDS = ["inbox", "drafts", "sent", "archive", "junk", "trash"]
@@ -81,13 +33,13 @@ class TestMailboxQuery:
 
     def test_mailbox_query_lists_the_folders(self, jmap_client, mailbox):
         """Each Messages folder is a Mailbox, its role as its id."""
-        result = jmap_client.request(MailboxQuery())
+        result = jmap_client.request(("Mailbox/query", {}))
 
         assert result.ids == FOLDER_IDS
 
     def test_mailbox_query_filters_by_role(self, jmap_client, mailbox):
         """Mailbox/query filters by role."""
-        result = jmap_client.request(MailboxQuery(filter={"role": "trash"}))
+        result = jmap_client.request(("Mailbox/query", {"filter": {"role": "trash"}}))
 
         assert result.ids == ["trash"]
 
@@ -97,7 +49,7 @@ class TestMailboxQuery:
         work = models.Label.objects.get(mailbox=mailbox, name="Work")
         factories.LabelFactory(name="Elsewhere")  # another mailbox's
 
-        result = jmap_client.request(MailboxGet(ids=None))
+        result = jmap_client.request(("Mailbox/get", {"ids": None}))
 
         labels = {m["id"]: m for m in result.list if m["role"] is None}
         assert set(labels) == {str(work.id), str(projects.id)}
@@ -118,7 +70,7 @@ class TestMailboxGet:
         add_message(mailbox)
         add_message(mailbox, is_archived=True)
 
-        result = jmap_client.request(MailboxGet(ids=["inbox", "archive"]))
+        result = jmap_client.request(("Mailbox/get", {"ids": ["inbox", "archive"]}))
 
         counts = {m["id"]: (m["totalEmails"], m["unreadEmails"]) for m in result.list}
         assert counts == {"inbox": (2, 1), "archive": (1, 1)}
@@ -127,8 +79,17 @@ class TestMailboxGet:
         """Mailbox/get works with back-references from Mailbox/query."""
         results = jmap_client.request(
             [
-                MailboxQuery(filter={"role": "inbox"}),
-                MailboxGet(ids=Ref("/ids")),
+                ("Mailbox/query", {"filter": {"role": "inbox"}}),
+                (
+                    "Mailbox/get",
+                    {
+                        "#ids": {
+                            "resultOf": "0",
+                            "name": "Mailbox/query",
+                            "path": "/ids",
+                        }
+                    },
+                ),
             ]
         )
 
@@ -137,7 +98,7 @@ class TestMailboxGet:
 
     def test_a_viewer_may_only_mark_mail(self, jmap_client, mailbox):
         """A viewer may set seen and flagged, but not move or send mail."""
-        result = jmap_client.request(MailboxGet(ids=["inbox"]))
+        result = jmap_client.request(("Mailbox/get", {"ids": ["inbox"]}))
 
         rights = result.list[0]["myRights"]
         assert rights["maySetSeen"] is True
@@ -149,7 +110,7 @@ class TestMailboxGet:
         """Test that Mailbox/get returns notFound for non-existent IDs."""
         fake_id = "00000000-0000-0000-0000-000000000000"
 
-        result = jmap_client.request(MailboxGet(ids=[fake_id]))
+        result = jmap_client.request(("Mailbox/get", {"ids": [fake_id]}))
 
         assert len(result.list) == 0
         assert fake_id in result.not_found
@@ -165,8 +126,12 @@ class TestAccounts:
         sales_message = add_message(sales)
         support_message = add_message(support)
 
-        sales_ids = jmap_client.for_account(str(sales.id)).request(EmailQuery()).ids
-        support_ids = jmap_client.for_account(str(support.id)).request(EmailQuery()).ids
+        sales_ids = (
+            jmap_client.for_account(str(sales.id)).request(("Email/query", {})).ids
+        )
+        support_ids = (
+            jmap_client.for_account(str(support.id)).request(("Email/query", {})).ids
+        )
 
         assert sales_ids == [str(sales_message.id)]
         assert support_ids == [str(support_message.id)]
@@ -183,7 +148,7 @@ class TestAccounts:
 
         def seen(mailbox):
             client = jmap_client.for_account(str(mailbox.id))
-            email = client.request(EmailGet(ids=[str(message.id)])).list[0]
+            email = client.request(("Email/get", {"ids": [str(message.id)]})).list[0]
             return email["keywords"].get("$seen", False)
 
         assert (seen(sales), seen(support)) == (True, False)
@@ -193,7 +158,7 @@ class TestAccounts:
         other = factories.MailboxFactory()
 
         result = jmap_client.for_account(str(other.id)).request(
-            EmailQuery(), raise_errors=False
+            ("Email/query", {}), raise_errors=False
         )
 
         assert result.method_name == "error"
@@ -205,7 +170,7 @@ class TestEmailQuery:
 
     def test_email_query_returns_emails(self, jmap_client, mailbox_with_threads):
         """Test that Email/query returns emails the user has access to."""
-        result = jmap_client.request(EmailQuery())
+        result = jmap_client.request(("Email/query", {}))
 
         assert len(result.ids) > 0
 
@@ -216,7 +181,9 @@ class TestEmailQuery:
         label = factories.LabelFactory(mailbox=mailbox, threads=[archived.thread])
 
         def query(mailbox_id):
-            return jmap_client.request(EmailQuery(filter={"inMailbox": mailbox_id})).ids
+            return jmap_client.request(
+                ("Email/query", {"filter": {"inMailbox": mailbox_id}})
+            ).ids
 
         assert query("inbox") == [str(inbox.id)]
         assert query("archive") == [str(archived.id)]
@@ -230,7 +197,7 @@ class TestEmailQuery:
         add_message(mailbox, is_trashed=True)
 
         def query(filter_obj):
-            return set(jmap_client.request(EmailQuery(filter=filter_obj)).ids)
+            return set(jmap_client.request(("Email/query", {"filter": filter_obj})).ids)
 
         either = [{"inMailbox": "inbox"}, {"inMailbox": "archive"}]
         assert query({"operator": "OR", "conditions": either}) == {
@@ -246,7 +213,7 @@ class TestEmailQuery:
     def test_email_query_refuses_an_unsupported_filter(self, jmap_client, mailbox):
         """A condition the server cannot apply is an error, not ignored."""
         result = jmap_client.request(
-            EmailQuery(filter={"text": "hello"}), raise_errors=False
+            ("Email/query", {"filter": {"text": "hello"}}), raise_errors=False
         )
 
         assert result.data["type"] == "unsupportedFilter"
@@ -268,13 +235,13 @@ class TestEmailQuery:
                 created_at=timezone.now() - timedelta(hours=i),
             )
 
-        result = jmap_client.request(EmailQuery(collapse_threads=True))
+        result = jmap_client.request(("Email/query", {"collapseThreads": True}))
 
         # Should only return 1 email (the latest) since all are in the same thread
         thread_ids_seen = set()
         for email_id in result.ids:
             # Get the email to check its threadId
-            email_result = jmap_client.request(EmailGet(ids=[email_id]))
+            email_result = jmap_client.request(("Email/get", {"ids": [email_id]}))
             thread_id = email_result.list[0]["threadId"]
             assert thread_id not in thread_ids_seen, "Same thread appeared twice"
             thread_ids_seen.add(thread_id)
@@ -297,7 +264,10 @@ class TestEmailQuery:
         )
 
         result = jmap_client.request(
-            EmailQuery(sort=[{"property": "receivedAt", "isAscending": False}])
+            (
+                "Email/query",
+                {"sort": [{"property": "receivedAt", "isAscending": False}]},
+            )
         )
 
         # Newest should be first
@@ -323,7 +293,7 @@ class TestEmailGet:
             sender=sender,
         )
 
-        result = jmap_client.request(EmailGet(ids=[str(message.id)]))
+        result = jmap_client.request(("Email/get", {"ids": [str(message.id)]}))
 
         assert len(result.list) == 1
         email = result.list[0]
@@ -337,7 +307,7 @@ class TestEmailGet:
         message = add_message(mailbox, is_sender=True, is_archived=True)
         label = factories.LabelFactory(mailbox=mailbox, threads=[message.thread])
 
-        result = jmap_client.request(EmailGet(ids=[str(message.id)]))
+        result = jmap_client.request(("Email/get", {"ids": [str(message.id)]}))
 
         assert result.list[0]["mailboxIds"] == {
             "sent": True,
@@ -358,7 +328,7 @@ class TestEmailGet:
             created_at=datetime(2026, 1, 2, 3, 4, 5, tzinfo=dt_timezone.utc)
         )
 
-        result = jmap_client.request(EmailGet(ids=[str(message.id)]))
+        result = jmap_client.request(("Email/get", {"ids": [str(message.id)]}))
 
         assert result.list[0]["receivedAt"] == "2026-01-02T03:04:05Z"
 
@@ -373,7 +343,10 @@ class TestEmailGet:
         message = factories.MessageFactory(thread=thread, sender=sender)
 
         result = jmap_client.request(
-            EmailGet(ids=[str(message.id)], properties=["threadId", "subject"])
+            (
+                "Email/get",
+                {"ids": [str(message.id)], "properties": ["threadId", "subject"]},
+            )
         )
 
         email = result.list[0]
@@ -395,7 +368,7 @@ class TestEmailGet:
         access.starred_at = timezone.now()  # $flagged
         access.save()
 
-        result = jmap_client.request(EmailGet(ids=[str(message.id)]))
+        result = jmap_client.request(("Email/get", {"ids": [str(message.id)]}))
 
         keywords = result.list[0]["keywords"]
         assert keywords.get("$seen") is True
@@ -419,7 +392,7 @@ class TestChanges:
     )
     def test_changes_cannot_be_calculated(self, jmap_client, mailbox, method):
         """The client is told to sync again from scratch (RFC 8620 §5.2, §5.6)."""
-        result = jmap_client.request(Changes(method), raise_errors=False)
+        result = jmap_client.request((method, {"sinceState": "0"}), raise_errors=False)
 
         assert result.method_name == "error"
         assert result.data["type"] == "cannotCalculateChanges"
@@ -428,7 +401,9 @@ class TestChanges:
         """An account the user cannot access is not found, as for any method."""
         client = jmap_client.for_account(str(factories.MailboxFactory().id))
 
-        result = client.request(Changes("Email/changes"), raise_errors=False)
+        result = client.request(
+            ("Email/changes", {"sinceState": "0"}), raise_errors=False
+        )
 
         assert result.data["type"] == "accountNotFound"
 
@@ -456,7 +431,7 @@ class TestThreadGet:
             thread=thread, sender=sender, created_at=timezone.now()
         )
 
-        result = jmap_client.request(ThreadGet(ids=[str(thread.id)]))
+        result = jmap_client.request(("Thread/get", {"ids": [str(thread.id)]}))
 
         assert len(result.list) == 1
         thread_data = result.list[0]
@@ -470,7 +445,7 @@ class TestThreadGet:
         """Test that Thread/get returns notFound for non-existent IDs."""
         fake_id = "00000000-0000-0000-0000-000000000000"
 
-        result = jmap_client.request(ThreadGet(ids=[fake_id]))
+        result = jmap_client.request(("Thread/get", {"ids": [fake_id]}))
 
         assert len(result.list) == 0
         assert fake_id in result.not_found
@@ -484,23 +459,26 @@ class TestEmailSet:
         mailbox = factories.MailboxFactory(users_admin=[user])
 
         result = jmap_client.request(
-            EmailSet(
-                create={
-                    "draft1": {
-                        "mailboxIds": {"drafts": True},
-                        "subject": "Test Draft",
-                        "from": [
-                            {
-                                "name": "Sender",
-                                "email": f"{mailbox.local_part}@{mailbox.domain.name}",
-                            }
-                        ],
-                        "to": [{"name": "Recipient", "email": "to@example.com"}],
-                        "bodyValues": {"1": {"value": "Hello, world!"}},
-                        "textBody": [{"partId": "1", "type": "text/plain"}],
-                        "keywords": {"$draft": True},
+            (
+                "Email/set",
+                {
+                    "create": {
+                        "draft1": {
+                            "mailboxIds": {"drafts": True},
+                            "subject": "Test Draft",
+                            "from": [
+                                {
+                                    "name": "Sender",
+                                    "email": f"{mailbox.local_part}@{mailbox.domain.name}",
+                                }
+                            ],
+                            "to": [{"name": "Recipient", "email": "to@example.com"}],
+                            "bodyValues": {"1": {"value": "Hello, world!"}},
+                            "textBody": [{"partId": "1", "type": "text/plain"}],
+                            "keywords": {"$draft": True},
+                        }
                     }
-                }
+                },
             )
         )
 
@@ -519,20 +497,23 @@ class TestEmailSet:
         factories.MailboxFactory(users_admin=[user])
 
         result = jmap_client.request(
-            EmailSet(
-                create={
-                    "draft1": {
-                        "mailboxIds": {"drafts": True},
-                        "subject": "HTML Draft",
-                        "to": [{"name": "Recipient", "email": "to@example.com"}],
-                        "bodyValues": {
-                            "t1": {"value": "Plain text body"},
-                            "h1": {"value": "<p>HTML body</p>"},
-                        },
-                        "textBody": [{"partId": "t1", "type": "text/plain"}],
-                        "htmlBody": [{"partId": "h1", "type": "text/html"}],
+            (
+                "Email/set",
+                {
+                    "create": {
+                        "draft1": {
+                            "mailboxIds": {"drafts": True},
+                            "subject": "HTML Draft",
+                            "to": [{"name": "Recipient", "email": "to@example.com"}],
+                            "bodyValues": {
+                                "t1": {"value": "Plain text body"},
+                                "h1": {"value": "<p>HTML body</p>"},
+                            },
+                            "textBody": [{"partId": "t1", "type": "text/plain"}],
+                            "htmlBody": [{"partId": "h1", "type": "text/html"}],
+                        }
                     }
-                }
+                },
             )
         )
 
@@ -552,13 +533,16 @@ class TestEmailSet:
         fake_id = "00000000-0000-0000-0000-000000000000"
 
         result = jmap_client.request(
-            EmailSet(
-                create={
-                    "draft1": {
-                        "mailboxIds": {fake_id: True},
-                        "subject": "Test",
+            (
+                "Email/set",
+                {
+                    "create": {
+                        "draft1": {
+                            "mailboxIds": {fake_id: True},
+                            "subject": "Test",
+                        }
                     }
-                }
+                },
             ),
             raise_errors=False,
         )
@@ -570,9 +554,12 @@ class TestEmailSet:
         message = add_message(mailbox)
 
         result = jmap_client.request(
-            EmailSet(
-                create={"draft1": {"mailboxIds": {"drafts": True}}},
-                destroy=[str(message.id)],
+            (
+                "Email/set",
+                {
+                    "create": {"draft1": {"mailboxIds": {"drafts": True}}},
+                    "destroy": [str(message.id)],
+                },
             )
         )
 
@@ -590,13 +577,16 @@ class TestEmailSet:
         message = factories.MessageFactory(thread=thread, sender=sender)
 
         result = jmap_client.request(
-            EmailSet(
-                update={
-                    str(message.id): {
-                        "keywords/$seen": True,
-                        "keywords/$flagged": True,
+            (
+                "Email/set",
+                {
+                    "update": {
+                        str(message.id): {
+                            "keywords/$seen": True,
+                            "keywords/$flagged": True,
+                        }
                     }
-                }
+                },
             )
         )
 
@@ -622,9 +612,13 @@ class TestEmailSet:
         access.read_at = newer.created_at
         access.save()
 
-        jmap_client.request(EmailSet(update={str(newer.id): {"keywords/$seen": False}}))
+        jmap_client.request(
+            ("Email/set", {"update": {str(newer.id): {"keywords/$seen": False}}})
+        )
 
-        result = jmap_client.request(EmailGet(ids=[str(older.id), str(newer.id)]))
+        result = jmap_client.request(
+            ("Email/get", {"ids": [str(older.id), str(newer.id)]})
+        )
         seen = {e["id"]: e["keywords"].get("$seen", False) for e in result.list}
         assert seen == {str(older.id): True, str(newer.id): False}
 
@@ -638,20 +632,23 @@ class TestEmailSet:
         sender = factories.ContactFactory(mailbox=mailbox)
         message = factories.MessageFactory(thread=thread, sender=sender)
 
-        result = jmap_client.request(EmailSet(destroy=[str(message.id)]))
+        result = jmap_client.request(("Email/set", {"destroy": [str(message.id)]}))
 
         assert result.data["destroyed"] is not None
         assert str(message.id) in result.data["destroyed"]
 
         message.refresh_from_db()
         assert message.is_trashed is True
+        # The thread's stats follow, so the web app lists it in Trash too
+        thread.refresh_from_db()
+        assert (thread.is_trashed, thread.has_active) == (True, False)
 
     def test_update_unknown_email_is_not_found(self, jmap_client, mailbox):
         """Updating an email that does not exist is a notFound SetError."""
         fake_id = "00000000-0000-0000-0000-000000000000"
 
         result = jmap_client.request(
-            EmailSet(update={fake_id: {"keywords/$seen": True}})
+            ("Email/set", {"update": {fake_id: {"keywords/$seen": True}}})
         )
 
         assert result.data["notUpdated"][fake_id]["type"] == "notFound"
@@ -662,7 +659,7 @@ class TestEmailSet:
         mock_create.side_effect = RuntimeError("internal detail")
 
         result = jmap_client.request(
-            EmailSet(create={"draft1": {"subject": "x"}}), raise_errors=False
+            ("Email/set", {"create": {"draft1": {"subject": "x"}}}), raise_errors=False
         )
 
         assert result.method_name == "error"
@@ -679,29 +676,35 @@ class TestEmailSubmission:
 
         # First create a draft via Email/set
         create_result = jmap_client.request(
-            EmailSet(
-                create={
-                    "draft1": {
-                        "mailboxIds": {"drafts": True},
-                        "subject": "Send Test",
-                        "to": [{"name": "Recipient", "email": "to@example.com"}],
-                        "bodyValues": {"1": {"value": "Message body"}},
-                        "textBody": [{"partId": "1", "type": "text/plain"}],
+            (
+                "Email/set",
+                {
+                    "create": {
+                        "draft1": {
+                            "mailboxIds": {"drafts": True},
+                            "subject": "Send Test",
+                            "to": [{"name": "Recipient", "email": "to@example.com"}],
+                            "bodyValues": {"1": {"value": "Message body"}},
+                            "textBody": [{"partId": "1", "type": "text/plain"}],
+                        }
                     }
-                }
+                },
             )
         )
         email_id = create_result.data["created"]["draft1"]["id"]
 
         # Submit it
         result = jmap_client.request(
-            EmailSubmissionSet(
-                create={
-                    "sub1": {
-                        "emailId": email_id,
-                        "identityId": str(mailbox.id),
+            (
+                "EmailSubmission/set",
+                {
+                    "create": {
+                        "sub1": {
+                            "emailId": email_id,
+                            "identityId": str(mailbox.id),
+                        }
                     }
-                }
+                },
             )
         )
 
@@ -728,13 +731,16 @@ class TestEmailSubmission:
         message = factories.MessageFactory(thread=thread, sender=sender, is_draft=False)
 
         result = jmap_client.request(
-            EmailSubmissionSet(
-                create={
-                    "sub1": {
-                        "emailId": str(message.id),
-                        "identityId": str(mailbox.id),
+            (
+                "EmailSubmission/set",
+                {
+                    "create": {
+                        "sub1": {
+                            "emailId": str(message.id),
+                            "identityId": str(mailbox.id),
+                        }
                     }
-                }
+                },
             ),
             raise_errors=False,
         )
@@ -748,29 +754,35 @@ class TestEmailSubmission:
 
         # Create a draft first
         create_result = jmap_client.request(
-            EmailSet(
-                create={
-                    "draft1": {
-                        "mailboxIds": {"drafts": True},
-                        "subject": "Test",
-                        "to": [{"name": "R", "email": "r@example.com"}],
-                        "bodyValues": {"1": {"value": "body"}},
-                        "textBody": [{"partId": "1", "type": "text/plain"}],
+            (
+                "Email/set",
+                {
+                    "create": {
+                        "draft1": {
+                            "mailboxIds": {"drafts": True},
+                            "subject": "Test",
+                            "to": [{"name": "R", "email": "r@example.com"}],
+                            "bodyValues": {"1": {"value": "body"}},
+                            "textBody": [{"partId": "1", "type": "text/plain"}],
+                        }
                     }
-                }
+                },
             )
         )
         email_id = create_result.data["created"]["draft1"]["id"]
 
         fake_identity = "00000000-0000-0000-0000-000000000000"
         result = jmap_client.request(
-            EmailSubmissionSet(
-                create={
-                    "sub1": {
-                        "emailId": email_id,
-                        "identityId": fake_identity,
+            (
+                "EmailSubmission/set",
+                {
+                    "create": {
+                        "sub1": {
+                            "emailId": email_id,
+                            "identityId": fake_identity,
+                        }
                     }
-                }
+                },
             ),
             raise_errors=False,
         )
@@ -782,10 +794,16 @@ class TestEmailSubmission:
         message = add_message(mailbox, is_draft=True)
 
         result = jmap_client.request(
-            EmailSubmissionSet(
-                create={
-                    "sub1": {"emailId": str(message.id), "identityId": str(mailbox.id)}
-                }
+            (
+                "EmailSubmission/set",
+                {
+                    "create": {
+                        "sub1": {
+                            "emailId": str(message.id),
+                            "identityId": str(mailbox.id),
+                        }
+                    }
+                },
             )
         )
 
@@ -798,26 +816,34 @@ class TestEmailSubmission:
         """onSuccessUpdateEmail applies the patch keyed by the submission's creation id."""
         mailbox = factories.MailboxFactory(users_admin=[user])
         create_result = jmap_client.request(
-            EmailSet(
-                create={
-                    "draft1": {
-                        "mailboxIds": {"drafts": True},
-                        "subject": "Test",
-                        "to": [{"name": "R", "email": "r@example.com"}],
-                        "bodyValues": {"1": {"value": "body"}},
-                        "textBody": [{"partId": "1", "type": "text/plain"}],
+            (
+                "Email/set",
+                {
+                    "create": {
+                        "draft1": {
+                            "mailboxIds": {"drafts": True},
+                            "subject": "Test",
+                            "to": [{"name": "R", "email": "r@example.com"}],
+                            "bodyValues": {"1": {"value": "body"}},
+                            "textBody": [{"partId": "1", "type": "text/plain"}],
+                        }
                     }
-                }
+                },
             )
         )
         email_id = create_result.data["created"]["draft1"]["id"]
 
         responses = jmap_client.request(
-            EmailSubmissionSet(
-                create={"sub1": {"emailId": email_id, "identityId": str(mailbox.id)}},
-                on_success_update_email={
-                    "#sub1": {"keywords/$seen": True},
-                    "#other": {"keywords/$flagged": True},
+            (
+                "EmailSubmission/set",
+                {
+                    "create": {
+                        "sub1": {"emailId": email_id, "identityId": str(mailbox.id)}
+                    },
+                    "onSuccessUpdateEmail": {
+                        "#sub1": {"keywords/$seen": True},
+                        "#other": {"keywords/$flagged": True},
+                    },
                 },
             )
         )
@@ -840,7 +866,7 @@ class TestIdentityGet:
         """Test listing all identities."""
         mailbox = factories.MailboxFactory(users_admin=[user])
 
-        result = jmap_client.request(IdentityGet())
+        result = jmap_client.request(("Identity/get", {}))
 
         assert len(result.list) >= 1
         identity_ids = [i["id"] for i in result.list]
@@ -854,7 +880,7 @@ class TestIdentityGet:
 
     def test_a_viewer_has_no_identity(self, jmap_client, mailbox):
         """Only a role that may send has the mailbox as an identity."""
-        result = jmap_client.request(IdentityGet())
+        result = jmap_client.request(("Identity/get", {}))
 
         assert result.list == []
 
@@ -862,7 +888,7 @@ class TestIdentityGet:
         """Test getting a specific identity by ID."""
         mailbox = factories.MailboxFactory(users_admin=[user])
 
-        result = jmap_client.request(IdentityGet(ids=[str(mailbox.id)]))
+        result = jmap_client.request(("Identity/get", {"ids": [str(mailbox.id)]}))
 
         assert len(result.list) == 1
         assert result.list[0]["id"] == str(mailbox.id)
@@ -871,7 +897,7 @@ class TestIdentityGet:
         """Test that nonexistent identity IDs appear in notFound."""
         fake_id = "00000000-0000-0000-0000-000000000000"
 
-        result = jmap_client.request(IdentityGet(ids=[fake_id]))
+        result = jmap_client.request(("Identity/get", {"ids": [fake_id]}))
 
         assert len(result.list) == 0
         assert fake_id in result.not_found

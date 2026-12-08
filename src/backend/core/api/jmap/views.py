@@ -1,12 +1,10 @@
 """JMAP API views."""
 
 import logging
-from urllib.parse import urlencode, urlparse
 
 from django.conf import settings
-from django.http import Http404, HttpResponse, HttpResponseRedirect
+from django.http import Http404, HttpResponse
 from django.utils.http import content_disposition_header
-from django.views import View
 
 from rest_framework.parsers import JSONParser
 from rest_framework.response import Response
@@ -24,7 +22,7 @@ from .accounts import (
     user_accounts,
 )
 from .errors import AccountNotFoundError, JMAPError
-from .methods import JMAPContext, MethodRegistry, resolve_args
+from .methods import MAX_OBJECTS, JMAPContext, MethodRegistry, resolve_args
 
 logger = logging.getLogger(__name__)
 
@@ -37,8 +35,8 @@ JMAP_CAPABILITIES = {
         "maxSizeRequest": 10000000,
         "maxConcurrentRequests": 4,
         "maxCallsInRequest": 16,
-        "maxObjectsInGet": 500,
-        "maxObjectsInSet": 500,
+        "maxObjectsInGet": MAX_OBJECTS,
+        "maxObjectsInSet": MAX_OBJECTS,
         "collationAlgorithms": ["i;ascii-casemap", "i;octet"],
     },
     MAIL: {},
@@ -113,56 +111,6 @@ class JMAPDownloadView(APIView):
         )
 
 
-class JMAPOIDCLoginView(View):
-    """
-    OIDC login helper for the JMAP demo webmail.
-
-    Initiates the existing backend OIDC flow and redirects back to
-    the demo with the access token in the URL fragment.
-
-    GET /api/v1.0/jmap/oidc-login?redirect_uri=<demo_url>
-    """
-
-    def get(self, request):
-        """Start or finish the OIDC flow, then redirect with the access token."""
-        redirect_uri = request.GET.get("redirect_uri", "")
-
-        # Store redirect_uri in session on first visit
-        if redirect_uri:
-            # Validate redirect_uri to prevent open redirects
-            parsed = urlparse(redirect_uri)
-            if not parsed.scheme or not parsed.netloc:
-                return HttpResponse("Invalid redirect_uri", status=400)
-            request.session["jmap_oidc_redirect_uri"] = redirect_uri
-
-        if not request.user.is_authenticated:
-            # Redirect to the existing OIDC login flow,
-            # with next= pointing back here after authentication
-            next_url = f"/api/{settings.API_VERSION}/jmap/oidc-login"
-            authenticate_url = f"/api/{settings.API_VERSION}/authenticate/?{urlencode({'next': next_url})}"
-            return HttpResponseRedirect(authenticate_url)
-
-        # User is authenticated — retrieve the access token from session
-        stored_redirect = request.session.pop("jmap_oidc_redirect_uri", "")
-        access_token = request.session.get("oidc_access_token", "")
-
-        if not stored_redirect:
-            return HttpResponse(
-                "Missing redirect_uri. Start the flow with ?redirect_uri=<url>",
-                status=400,
-            )
-
-        if not access_token:
-            return HttpResponse(
-                "No OIDC access token in session. "
-                "Ensure OIDC_STORE_ACCESS_TOKEN=True is set.",
-                status=500,
-            )
-
-        # Redirect back to the demo with the token in the URL fragment
-        return HttpResponseRedirect(f"{stored_redirect}#access_token={access_token}")
-
-
 class JMAPAPIView(APIView):
     """
     JMAP API endpoint for method calls.
@@ -204,6 +152,16 @@ class JMAPAPIView(APIView):
                     status=400,
                 )
 
+        max_calls = JMAP_CAPABILITIES["urn:ietf:params:jmap:core"]["maxCallsInRequest"]
+        if len(method_calls) > max_calls:
+            return Response(
+                {
+                    "type": "urn:ietf:params:jmap:error:limit",
+                    "limit": "maxCallsInRequest",
+                },
+                status=400,
+            )
+
         # Process method calls
         method_responses = []
         results_by_call_id = {}
@@ -218,7 +176,9 @@ class JMAPAPIView(APIView):
                             "type": "invalidArguments",
                             "description": "Method call must be [name, args, callId]",
                         },
-                        call[2] if len(call) > 2 else "unknown",
+                        call[2]
+                        if isinstance(call, list) and len(call) > 2
+                        else "unknown",
                     ]
                 )
                 continue

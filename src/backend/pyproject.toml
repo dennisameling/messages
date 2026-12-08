@@ -87,7 +87,6 @@ dev = [
     "drf-spectacular-sidecar==2026.10.1",
     "flower==2.2.0",
     "hypothesis==6.170.1",
-    "jmapc==0.4.1",
     "pip-audit==2.10.1",
     "pipdeptree==2.35.3",
     "pylint-django==2.8.0",

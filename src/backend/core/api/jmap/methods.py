@@ -13,11 +13,15 @@ from django.db import transaction
 from django.db.models import OuterRef, Q, Subquery
 from django.utils import timezone
 
-from core import models
+from jmap_email import ComposeError
+from rest_framework import exceptions as drf_exceptions
+
+from core import enums, models
 from core.mda.draft import create_draft
 from core.mda.outbound import prepare_outbound_message
 from core.mda.outbound_tasks import send_message_task
 from core.services.search.tasks import update_threads_mailbox_flags_task
+from core.services.throttle import ThrottleLimitExceeded
 
 from . import folders
 from .accounts import Account, get_account
@@ -29,11 +33,17 @@ from .errors import (
     InvalidResultReferenceError,
     JMAPError,
     NotFoundError,
+    RateLimitError,
+    RequestTooLargeError,
+    ServerFailError,
     UnknownMethodError,
     UnsupportedFilterError,
 )
 
 logger = logging.getLogger(__name__)
+
+# The most objects one Email/query returns, and the session's maxObjectsInGet.
+MAX_OBJECTS = 500
 
 
 def utc_date(value: datetime | None) -> str | None:
@@ -90,11 +100,6 @@ class MethodRegistry:
             raise UnknownMethodError(f"Unknown method: {method_name}")
         return handler
 
-    @classmethod
-    def get_registered_methods(cls) -> list[str]:
-        """Get list of registered method names."""
-        return list(cls._methods.keys())
-
 
 class JMAPContext:
     """Execution context for JMAP methods."""
@@ -102,6 +107,8 @@ class JMAPContext:
     def __init__(self, user, results_by_call_id: dict[str, dict]):
         self.user = user
         self.results_by_call_id = results_by_call_id
+        # creation id -> server id of what this request's /set methods created
+        self.created_ids: dict[str, str] = {}
         self.implicit_responses: list[list] = []
         self.current_call_id: str = ""
 
@@ -127,79 +134,66 @@ class BaseMethod:
             raise InvalidArgumentsError("Missing required argument: accountId")
         return get_account(self.context.user, account_id)
 
-    def resolve_value(self, value: Any) -> Any:
-        """Resolve a value, handling back-references."""
-        if isinstance(value, dict) and "resultOf" in value:
-            return self._resolve_reference(value)
-        return value
 
-    def _resolve_reference(self, ref: dict) -> Any:
-        """Resolve a single ResultReference."""
-        call_id = ref.get("resultOf")
-        path = ref.get("path", "/")
+def _navigate_path(obj: Any, path: str) -> Any:
+    """Navigate a JSON Pointer with the "*" wildcard of RFC 8620 §3.7."""
+    if path in ("/", ""):
+        return obj
 
-        if call_id not in self.context.results_by_call_id:
-            raise InvalidResultReferenceError(f"Unknown callId: {call_id}")
+    parts = path.strip("/").split("/")
+    current = obj
 
-        result = self.context.results_by_call_id[call_id]
-        return self._navigate_path(result, path)
-
-    def _navigate_path(self, obj: Any, path: str) -> Any:
-        """Navigate a JSONPointer-like path."""
-        if path in ("/", ""):
-            return obj
-
-        parts = path.strip("/").split("/")
-        current = obj
-
-        for i, part in enumerate(parts):
-            if part == "*":
-                # Wildcard: extract from all items in list
-                if not isinstance(current, list):
-                    raise InvalidResultReferenceError(
-                        f"Cannot use '*' on non-list: {type(current)}"
-                    )
-                # Return the remaining path applied to each item
-                remaining_parts = parts[i + 1 :]
-                if remaining_parts:
-                    remaining_path = "/" + "/".join(remaining_parts)
-                    return [
-                        self._navigate_path(item, remaining_path) for item in current
-                    ]
-                return current
-            if isinstance(current, dict):
-                if part not in current:
-                    raise InvalidResultReferenceError(f"Key not found: {part}")
-                current = current[part]
-            elif isinstance(current, list):
-                try:
-                    idx = int(part)
-                    current = current[idx]
-                except (ValueError, IndexError) as e:
-                    raise InvalidResultReferenceError(
-                        f"Invalid list index: {part}"
-                    ) from e
-            else:
+    for i, part in enumerate(parts):
+        if part == "*":
+            if not isinstance(current, list):
                 raise InvalidResultReferenceError(
-                    f"Cannot navigate into {type(current)}"
+                    f"Cannot use '*' on non-list: {type(current)}"
                 )
+            remaining_path = "/" + "/".join(parts[i + 1 :])
+            results = []
+            for item in current:
+                value = _navigate_path(item, remaining_path)
+                # Arrays found by the rest of the pointer are concatenated
+                if isinstance(value, list):
+                    results.extend(value)
+                else:
+                    results.append(value)
+            return results
+        if isinstance(current, dict):
+            if part not in current:
+                raise InvalidResultReferenceError(f"Key not found: {part}")
+            current = current[part]
+        elif isinstance(current, list):
+            try:
+                current = current[int(part)]
+            except (ValueError, IndexError) as e:
+                raise InvalidResultReferenceError(f"Invalid list index: {part}") from e
+        else:
+            raise InvalidResultReferenceError(f"Cannot navigate into {type(current)}")
 
-        return current
+    return current
+
+
+def _resolve_reference(ref: Any, context: JMAPContext) -> Any:
+    """Resolve a ResultReference (RFC 8620 §3.7) against the earlier responses."""
+    if not isinstance(ref, dict) or "resultOf" not in ref:
+        raise InvalidResultReferenceError("Not a ResultReference")
+    call_id = ref["resultOf"]
+    if call_id not in context.results_by_call_id:
+        raise InvalidResultReferenceError(f"Unknown callId: {call_id}")
+    return _navigate_path(context.results_by_call_id[call_id], ref.get("path", "/"))
 
 
 def resolve_args(args: dict, context: JMAPContext) -> dict:
-    """Resolve all back-references in method arguments."""
+    """Resolve all back-references ("#key" arguments) in method arguments."""
+    if not isinstance(args, dict):
+        raise InvalidArgumentsError("Method arguments must be an object")
     resolved = {}
-    base_method = BaseMethod(context)
-
     for key, value in args.items():
         if key.startswith("#"):
-            # Key starts with # - this is a back-reference
-            actual_key = key[1:]
-            resolved[actual_key] = base_method.resolve_value(value)
+            resolved[key[1:]] = _resolve_reference(value, context)
         else:
             resolved[key] = value
-
     return resolved
 
 
@@ -215,6 +209,10 @@ class MailboxQuery(BaseMethod):
         filter_obj = args.get("filter") or {}
         position = args.get("position", 0)
         limit = args.get("limit")
+        if not isinstance(position, int) or position < 0:
+            raise InvalidArgumentsError("position must be a non-negative integer")
+        if limit is not None and (not isinstance(limit, int) or limit < 0):
+            raise InvalidArgumentsError("limit must be a non-negative integer")
 
         mailboxes = folders.account_mailboxes(account)
         for key, value in filter_obj.items():
@@ -247,7 +245,7 @@ class MailboxGet(BaseMethod):
 
     def execute(self, args: dict) -> dict:
         account = self._get_account(args)
-        ids = self.resolve_value(args.get("ids"))
+        ids = args.get("ids")
         properties = args.get("properties")
 
         mailboxes = folders.account_mailboxes(account)
@@ -281,7 +279,12 @@ class EmailQuery(BaseMethod):
         sort = args.get("sort", [{"property": "receivedAt", "isAscending": False}])
         collapse_threads = args.get("collapseThreads", False)
         position = args.get("position", 0)
-        limit = args.get("limit", 50)
+        limit = args.get("limit")
+        if not isinstance(position, int) or position < 0:
+            raise InvalidArgumentsError("position must be a non-negative integer")
+        if limit is not None and (not isinstance(limit, int) or limit < 0):
+            raise InvalidArgumentsError("limit must be a non-negative integer")
+        limit = min(limit if limit is not None else 50, MAX_OBJECTS)
 
         messages = folders.account_messages(account).filter(
             self._filter_q(account, filter_obj)
@@ -318,6 +321,7 @@ class EmailQuery(BaseMethod):
             "queryState": self._get_state(),
             "canCalculateChanges": False,
             "position": position,
+            "limit": limit,
             "ids": [str(mid) for mid in message_ids],
             "total": total,
         }
@@ -342,9 +346,7 @@ class EmailQuery(BaseMethod):
         query = Q()
         for key, value in filter_obj.items():
             if key == "inMailbox":
-                query &= (
-                    folders.mailbox_q(account, self.resolve_value(value)) or nothing
-                )
+                query &= folders.mailbox_q(account, value) or nothing
             elif key == "after":
                 query &= Q(created_at__gte=parse_utc_date(value))
             elif key == "before":
@@ -372,7 +374,9 @@ class EmailQuery(BaseMethod):
                 django_field = f"-{django_field}"
             order_by.append(django_field)
 
-        return order_by or ["-created_at"]
+        # "id" keeps position/limit paging stable when sort keys tie (bulk
+        # imports share a created_at)
+        return [*(order_by or ["-created_at"]), "id"]
 
 
 @MethodRegistry.register("Email/get")
@@ -381,11 +385,13 @@ class EmailGet(BaseMethod):
 
     def execute(self, args: dict) -> dict:
         account = self._get_account(args)
-        ids = self.resolve_value(args.get("ids"))
+        ids = args.get("ids")
         properties = args.get("properties")
 
         if ids is None:
             raise InvalidArgumentsError("ids is required for Email/get")
+        if len(ids) > MAX_OBJECTS:
+            raise RequestTooLargeError(f"At most {MAX_OBJECTS} ids per call")
 
         messages = list(
             folders.account_messages(account)
@@ -494,10 +500,12 @@ class ThreadGet(BaseMethod):
 
     def execute(self, args: dict) -> dict:
         account = self._get_account(args)
-        ids = self.resolve_value(args.get("ids"))
+        ids = args.get("ids")
 
         if ids is None:
             raise InvalidArgumentsError("ids is required for Thread/get")
+        if len(ids) > MAX_OBJECTS:
+            raise RequestTooLargeError(f"At most {MAX_OBJECTS} ids per call")
 
         threads = models.Thread.objects.filter(
             id__in=valid_ids(ids), accesses__mailbox=account.mailbox
@@ -558,9 +566,9 @@ class EmailSetMethod(BaseMethod):
 
     def execute(self, args: dict) -> dict:
         account = self._get_account(args)
-        create = args.get("create", {})
-        update = args.get("update", {})
-        destroy = args.get("destroy", [])
+        create = args.get("create") or {}
+        update = args.get("update") or {}
+        destroy = args.get("destroy") or []
 
         created = {}
         not_created = {}
@@ -573,6 +581,7 @@ class EmailSetMethod(BaseMethod):
         for creation_id, email_data in create.items():
             try:
                 created[creation_id] = self._create_email(account, email_data)
+                self.context.created_ids[creation_id] = created[creation_id]["id"]
             except JMAPError as e:
                 not_created[creation_id] = e.to_set_error()
 
@@ -613,10 +622,16 @@ class EmailSetMethod(BaseMethod):
             raise InvalidPropertiesError("mailboxIds must hold the Drafts mailbox")
 
         # Extract fields
-        subject = email_data.get("subject", "")
-        to_list = email_data.get("to", [])
-        cc_list = email_data.get("cc", [])
-        bcc_list = email_data.get("bcc", [])
+        # Only text/html bodies are kept: refuse what would be dropped silently
+        if email_data.get("bodyStructure") or email_data.get("attachments"):
+            raise InvalidPropertiesError(
+                "bodyStructure and attachments are not supported: "
+                "send textBody/htmlBody with bodyValues"
+            )
+        subject = email_data.get("subject") or ""
+        to_list = email_data.get("to") or []
+        cc_list = email_data.get("cc") or []
+        bcc_list = email_data.get("bcc") or []
 
         to_emails = [addr["email"] for addr in to_list if "email" in addr]
         cc_emails = [addr["email"] for addr in cc_list if "email" in addr]
@@ -625,12 +640,12 @@ class EmailSetMethod(BaseMethod):
         # Extract body content from JMAP bodyValues / textBody / htmlBody
         text_body = ""
         html_body = ""
-        body_values = email_data.get("bodyValues", {})
-        for part in email_data.get("textBody", []):
+        body_values = email_data.get("bodyValues") or {}
+        for part in email_data.get("textBody") or []:
             part_id = part.get("partId")
             if part_id and part_id in body_values:
                 text_body = body_values[part_id].get("value", "")
-        for part in email_data.get("htmlBody", []):
+        for part in email_data.get("htmlBody") or []:
             part_id = part.get("partId")
             if part_id and part_id in body_values:
                 html_body = body_values[part_id].get("value", "")
@@ -682,13 +697,17 @@ class EmailSetMethod(BaseMethod):
 
         # Collect keyword changes from a full replacement or per-keyword patches
         changes = {}
-        if "keywords" in patch:
-            keywords = patch["keywords"] or {}
-            changes["$seen"] = bool(keywords.get("$seen"))
-            changes["$flagged"] = bool(keywords.get("$flagged"))
         for key, value in patch.items():
-            if key in ("keywords/$seen", "keywords/$flagged"):
+            if key == "keywords":
+                keywords = value or {}
+                changes["$seen"] = bool(keywords.get("$seen"))
+                changes["$flagged"] = bool(keywords.get("$flagged"))
+            elif key in ("keywords/$seen", "keywords/$flagged"):
                 changes[key.removeprefix("keywords/")] = bool(value)
+            else:
+                # Moving mail and other keywords are not supported: say so,
+                # rather than report an update that changed nothing.
+                raise InvalidPropertiesError(f"Cannot update {key}")
 
         accesses = models.ThreadAccess.objects.filter(
             thread=message.thread, mailbox=account.mailbox
@@ -723,6 +742,8 @@ class EmailSetMethod(BaseMethod):
         message.is_trashed = True
         message.trashed_at = timezone.now()
         message.save(update_fields=["is_trashed", "trashed_at", "updated_at"])
+        # The thread's denormalized flags drive its place in the web app's lists
+        message.thread.update_stats()
 
 
 # ---------- EmailSubmission/set Method ----------
@@ -734,8 +755,8 @@ class EmailSubmissionSetMethod(BaseMethod):
 
     def execute(self, args: dict) -> dict:
         account = self._get_account(args)
-        create = args.get("create", {})
-        on_success_update = args.get("onSuccessUpdateEmail", {})
+        create = args.get("create") or {}
+        on_success_update = args.get("onSuccessUpdateEmail") or {}
 
         created = {}
         not_created = {}
@@ -764,6 +785,10 @@ class EmailSubmissionSetMethod(BaseMethod):
     def _create_submission(self, account: Account, submission_data: dict) -> dict:
         """Submit a draft email for delivery."""
         email_id = submission_data.get("emailId")
+        # An id may be "#" + the creation id of an email made earlier in this
+        # request (RFC 8620 §5.3).
+        if isinstance(email_id, str) and email_id.startswith("#"):
+            email_id = self.context.created_ids.get(email_id[1:], email_id)
         identity_id = submission_data.get("identityId")
 
         if not account.can_send:
@@ -772,24 +797,74 @@ class EmailSubmissionSetMethod(BaseMethod):
         if identity_id != account.id:
             raise InvalidPropertiesError(f"Identity not found: {identity_id}")
 
-        # Get the draft message
-        message = (
-            folders.account_messages(account)
-            .filter(id__in=valid_ids([email_id]))
-            .select_related("thread", "sender", "draft_blob", "signature")
-            .first()
-        )
-        if not message:
-            raise InvalidPropertiesError(f"Email not found: {email_id}")
-        if not message.is_draft:
-            raise InvalidPropertiesError("Email is not a draft")
+        with transaction.atomic():
+            # Lock the draft, as the web app's send does: two submissions of one
+            # draft must not both send it.
+            message = (
+                folders.account_messages(account)
+                .filter(id__in=valid_ids([email_id]))
+                .select_related("thread", "sender", "draft_blob", "signature")
+                .select_for_update(of=("self",))
+                .first()
+            )
+            if not message:
+                raise InvalidPropertiesError(f"Email not found: {email_id}")
+            if not message.is_draft:
+                raise InvalidPropertiesError("Email is not a draft")
+            # The mailbox must hold the thread with edit rights, as for the web
+            # app's send: a SENDER role on the mailbox is not enough.
+            if not models.ThreadAccess.objects.filter(
+                thread_id=message.thread_id,
+                mailbox=account.mailbox,
+                role=enums.ThreadAccessRoleChoices.EDITOR,
+            ).exists():
+                raise ForbiddenError("This account may not send on this thread")
 
-        # Read body from draft_blob
+            text_body, html_body = self._read_draft_body(message)
+
+            # Prepare the message for sending
+            try:
+                prepared = prepare_outbound_message(
+                    mailbox_sender=account.mailbox,
+                    message=message,
+                    text_body=text_body,
+                    html_body=html_body,
+                    user=self.context.user,
+                )
+            except ComposeError as e:
+                raise InvalidPropertiesError(
+                    "This email cannot be sent: an address or attachment cannot "
+                    "be put on the wire"
+                ) from e
+            except ThrottleLimitExceeded as e:
+                raise RateLimitError(str(e)) from e
+            except drf_exceptions.ValidationError as e:
+                raise InvalidPropertiesError(
+                    f"This email cannot be sent: {e.detail}"
+                ) from e
+            if not prepared:
+                raise ServerFailError("Failed to prepare the email for sending")
+
+            message.refresh_from_db()
+            message.thread.update_stats(source_message=message)
+            # Queue the send only once the prepared message is committed
+            transaction.on_commit(lambda: send_message_task.delay(str(message.id)))
+
+        return {
+            "id": str(message.id),
+            "emailId": str(message.id),
+            "threadId": str(message.thread_id),
+            "undoStatus": "final",
+        }
+
+    @staticmethod
+    def _read_draft_body(message: models.Message) -> tuple[str, str]:
+        """The draft's (text, html) body, as Email/set stored it."""
         text_body = ""
         html_body = ""
         if message.draft_blob:
+            blob_content = message.draft_blob.get_content()
             try:
-                blob_content = message.draft_blob.get_content()
                 body_data = json.loads(blob_content)
                 if body_data.get("format") == "jmap":
                     text_body = body_data.get("textBody", "")
@@ -798,28 +873,8 @@ class EmailSubmissionSetMethod(BaseMethod):
                     # Legacy format - treat as plain text
                     text_body = blob_content.decode("utf-8")
             except (json.JSONDecodeError, UnicodeDecodeError):
-                text_body = message.draft_blob.get_content().decode(
-                    "utf-8", errors="replace"
-                )
-
-        # Prepare and queue the message for sending
-        prepare_outbound_message(
-            mailbox_sender=account.mailbox,
-            message=message,
-            text_body=text_body,
-            html_body=html_body,
-            user=self.context.user,
-        )
-
-        # Queue async send task
-        send_message_task.delay(str(message.id))
-
-        return {
-            "id": str(message.id),
-            "emailId": str(message.id),
-            "threadId": str(message.thread_id),
-            "undoStatus": "final",
-        }
+                text_body = blob_content.decode("utf-8", errors="replace")
+        return text_body, html_body
 
     def _apply_on_success(
         self,

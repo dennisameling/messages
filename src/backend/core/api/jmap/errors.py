@@ -23,12 +23,6 @@ class JMAPError(Exception):
         return {"type": self.error_type, "description": self.description}
 
 
-class UnknownCapabilityError(JMAPError):
-    """The request used a capability not advertised in the session."""
-
-    error_type = "unknownCapability"
-
-
 class UnknownMethodError(JMAPError):
     """The method name is not recognized."""
 
@@ -87,3 +81,15 @@ class CannotCalculateChangesError(JMAPError):
     """The server cannot calculate the changes since the given state."""
 
     error_type = "cannotCalculateChanges"
+
+
+class RateLimitError(JMAPError):
+    """Too many submissions were created recently (RFC 8620 §5.3)."""
+
+    error_type = "rateLimit"
+
+
+class RequestTooLargeError(JMAPError):
+    """The request asks for more objects than the server allows (RFC 8620 §5.1)."""
+
+    error_type = "requestTooLarge"
