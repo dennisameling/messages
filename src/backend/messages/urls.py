@@ -11,12 +11,13 @@ from django.db.utils import OperationalError
 from django.http import HttpResponse
 from django.urls import include, path, re_path
 
-from core.api.jmap.views import JMAPSessionView
 from drf_spectacular.views import (
     SpectacularJSONAPIView,
     SpectacularRedocView,
     SpectacularSwaggerView,
 )
+
+from core.api.jmap.views import JMAPSessionView
 
 logger = getLogger(__name__)
 

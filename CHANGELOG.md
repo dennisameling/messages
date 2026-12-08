@@ -10,6 +10,7 @@ and this project adheres to
 
 ### Added
 
+- Add a JMAP endpoint (RFC 8620, RFC 8621) for mail clients
 - Support passkey sign-in in the `lst-dsfr` Keycloak theme (off by default)
 - Add the `lst-dsfr` login and account theme (Keycloakify, react-dsfr) with
   the ProConnect look. The dev realm keeps the built-in themes.

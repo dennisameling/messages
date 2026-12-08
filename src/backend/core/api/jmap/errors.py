@@ -18,6 +18,10 @@ class JMAPError(Exception):
             call_id,
         ]
 
+    def to_set_error(self) -> dict:
+        """Convert to a SetError for one object of a /set method."""
+        return {"type": self.error_type, "description": self.description}
+
 
 class UnknownCapabilityError(JMAPError):
     """The request used a capability not advertised in the session."""
@@ -53,6 +57,12 @@ class ForbiddenError(JMAPError):
     """The action is forbidden for the authenticated user."""
 
     error_type = "forbidden"
+
+
+class NotFoundError(JMAPError):
+    """The object to update or destroy does not exist."""
+
+    error_type = "notFound"
 
 
 class ServerFailError(JMAPError):

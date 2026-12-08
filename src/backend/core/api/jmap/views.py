@@ -1,11 +1,13 @@
 """JMAP API views."""
 
+import logging
 from datetime import datetime
 from datetime import timezone as dt_timezone
 from urllib.parse import urlencode, urlparse
 
 from django.conf import settings
-from django.http import HttpResponse, HttpResponseRedirect
+from django.http import Http404, HttpResponse, HttpResponseRedirect
+from django.utils.http import content_disposition_header
 from django.views import View
 
 from rest_framework.parsers import JSONParser
@@ -20,7 +22,10 @@ from .errors import (
 )
 from .methods import JMAPContext, MethodRegistry, resolve_args
 
-# JMAP capabilities we support
+logger = logging.getLogger(__name__)
+
+# JMAP capabilities we support. The mail and submission capabilities carry their
+# properties per account (RFC 8621 §1.3, §7), so the session lists them empty.
 JMAP_CAPABILITIES = {
     "urn:ietf:params:jmap:core": {
         "maxSizeUpload": 50000000,
@@ -32,6 +37,11 @@ JMAP_CAPABILITIES = {
         "maxObjectsInSet": 500,
         "collationAlgorithms": ["i;ascii-casemap", "i;octet"],
     },
+    "urn:ietf:params:jmap:mail": {},
+    "urn:ietf:params:jmap:submission": {},
+}
+
+ACCOUNT_CAPABILITIES = {
     "urn:ietf:params:jmap:mail": {
         "maxMailboxesPerEmail": None,
         "maxMailboxDepth": None,
@@ -81,9 +91,7 @@ class JMAPSessionView(APIView):
                 "name": primary_email,
                 "isPersonal": True,
                 "isReadOnly": False,
-                "accountCapabilities": {
-                    "urn:ietf:params:jmap:mail": {},
-                },
+                "accountCapabilities": ACCOUNT_CAPABILITIES,
             }
         }
 
@@ -95,16 +103,52 @@ class JMAPSessionView(APIView):
             "accounts": accounts,
             "primaryAccounts": {
                 "urn:ietf:params:jmap:mail": account_id,
+                "urn:ietf:params:jmap:submission": account_id,
             },
             "username": primary_email,
             "apiUrl": base_url,
-            "downloadUrl": f"{base_url}download/{{accountId}}/{{blobId}}/{{name}}",
+            "downloadUrl": (
+                f"{base_url}download/{{accountId}}/{{blobId}}/{{name}}?accept={{type}}"
+            ),
             "uploadUrl": f"{base_url}upload/{{accountId}}/",
             "eventSourceUrl": f"{base_url}eventsource/?types={{types}}&closeafter={{closeafter}}&ping={{ping}}",
             "state": datetime.now(dt_timezone.utc).isoformat(),
         }
 
         return Response(session)
+
+
+class JMAPDownloadView(APIView):
+    """
+    JMAP blob download (RFC 8620 §6.2).
+
+    Serves a message's raw RFC 5322 source, by the blobId Email/get reports.
+    """
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, account_id, blob_id, name):
+        """Return the blob's bytes as the type the client asked for."""
+        if account_id != str(request.user.id):
+            raise Http404
+        message = (
+            models.Message.objects.filter(
+                blob_id=blob_id,
+                thread__accesses__mailbox__accesses__user=request.user,
+            )
+            .select_related("blob")
+            .first()
+        )
+        if message is None:
+            raise Http404
+        return HttpResponse(
+            message.blob.get_content(),
+            content_type=request.GET.get("accept") or "application/octet-stream",
+            headers={
+                "Content-Disposition": content_disposition_header(True, name),
+                "Cache-Control": "private, immutable, max-age=31536000",
+            },
+        )
 
 
 class JMAPOIDCLoginView(View):
@@ -118,6 +162,7 @@ class JMAPOIDCLoginView(View):
     """
 
     def get(self, request):
+        """Start or finish the OIDC flow, then redirect with the access token."""
         redirect_uri = request.GET.get("redirect_uri", "")
 
         # Store redirect_uri in session on first visit
@@ -132,9 +177,7 @@ class JMAPOIDCLoginView(View):
             # Redirect to the existing OIDC login flow,
             # with next= pointing back here after authentication
             next_url = f"/api/{settings.API_VERSION}/jmap/oidc-login"
-            authenticate_url = (
-                f"/api/{settings.API_VERSION}/authenticate/?{urlencode({'next': next_url})}"
-            )
+            authenticate_url = f"/api/{settings.API_VERSION}/authenticate/?{urlencode({'next': next_url})}"
             return HttpResponseRedirect(authenticate_url)
 
         # User is authenticated — retrieve the access token from session
@@ -244,12 +287,13 @@ class JMAPAPIView(APIView):
 
             except JMAPError as e:
                 method_responses.append(e.to_response(call_id))
-            except Exception as e:
-                # Catch any unexpected errors
+            except Exception:  # pylint: disable=broad-exception-caught
+                # Log unexpected errors, but don't expose their details
+                logger.exception("Unexpected error in JMAP method %s", method_name)
                 method_responses.append(
                     [
                         "error",
-                        {"type": "serverFail", "description": str(e)},
+                        {"type": "serverFail"},
                         call_id,
                     ]
                 )

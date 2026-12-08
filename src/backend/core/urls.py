@@ -5,7 +5,12 @@ from django.urls import include, path
 
 from rest_framework.routers import DefaultRouter
 
-from core.api.jmap.views import JMAPAPIView, JMAPOIDCLoginView, JMAPSessionView
+from core.api.jmap.views import (
+    JMAPAPIView,
+    JMAPDownloadView,
+    JMAPOIDCLoginView,
+    JMAPSessionView,
+)
 from core.api.viewsets.blob import BlobViewSet
 from core.api.viewsets.calendar import (
     CalendarAddEventView,
@@ -354,6 +359,11 @@ urlpatterns = [
         f"api/{settings.API_VERSION}/jmap/",
         JMAPAPIView.as_view(),
         name="jmap-api",
+    ),
+    path(
+        f"api/{settings.API_VERSION}/jmap/download/<str:account_id>/<uuid:blob_id>/<str:name>",
+        JMAPDownloadView.as_view(),
+        name="jmap-download",
     ),
     path(
         f"api/{settings.API_VERSION}/jmap/oidc-login",

@@ -1,7 +1,12 @@
 """Tests for JMAP methods using jmapc library."""
+# pylint: disable=unused-argument
 
 import json
-from datetime import timedelta
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from datetime import timezone as dt_timezone
+from typing import Any
 from unittest.mock import patch
 
 from django.utils import timezone
@@ -16,11 +21,7 @@ from jmapc.methods import (
     ThreadGet,
 )
 
-from dataclasses import dataclass, field
-from typing import Any
-
 from core import enums, factories, models
-from core.tests.api.jmap.conftest import JMAPTestError
 
 pytestmark = pytest.mark.django_db
 
@@ -42,9 +43,7 @@ class EmailSet:
 class EmailSubmissionSet:
     """Test helper for EmailSubmission/set."""
 
-    jmap_method_name: str = field(
-        default="EmailSubmission/set", init=False, repr=False
-    )
+    jmap_method_name: str = field(default="EmailSubmission/set", init=False, repr=False)
     create: dict[str, Any] | None = None
     on_success_update_email: dict[str, Any] | None = None
 
@@ -68,8 +67,6 @@ class TestMailboxQuery:
 
     def test_mailbox_query_filters_by_name(self, jmap_client, user):
         """Test that Mailbox/query can filter by name."""
-        import uuid
-
         # Create mailboxes with specific names using unique domain
         domain_name = f"filter-{uuid.uuid4().hex[:8]}.com"
         domain = factories.MailDomainFactory(name=domain_name)
@@ -259,6 +256,23 @@ class TestEmailGet:
         assert email["subject"] == "Test Email"
         assert email["from"][0]["email"] == "sender@test.com"
 
+    def test_email_get_dates_are_utc_dates(self, jmap_client, user):
+        """receivedAt is an RFC 8620 UTCDate: "Z", and no fraction when it is zero."""
+        mailbox = factories.MailboxFactory(users_read=[user])
+        thread = factories.ThreadFactory()
+        factories.ThreadAccessFactory(
+            mailbox=mailbox, thread=thread, role=enums.ThreadAccessRoleChoices.EDITOR
+        )
+        sender = factories.ContactFactory(mailbox=mailbox)
+        message = factories.MessageFactory(thread=thread, sender=sender)
+        models.Message.objects.filter(id=message.id).update(
+            created_at=datetime(2026, 1, 2, 3, 4, 5, tzinfo=dt_timezone.utc)
+        )
+
+        result = jmap_client.request(EmailGet(ids=[str(message.id)]))
+
+        assert result.list[0]["receivedAt"] == "2026-01-02T03:04:05Z"
+
     def test_email_get_with_properties(self, jmap_client, user):
         """Test that Email/get respects the properties parameter."""
         mailbox = factories.MailboxFactory(users_read=[user])
@@ -283,17 +297,14 @@ class TestEmailGet:
         """Test that Email/get includes keywords (flags)."""
         mailbox = factories.MailboxFactory(users_read=[user])
         thread = factories.ThreadFactory()
-        factories.ThreadAccessFactory(
+        access = factories.ThreadAccessFactory(
             mailbox=mailbox, thread=thread, role=enums.ThreadAccessRoleChoices.EDITOR
         )
         sender = factories.ContactFactory(mailbox=mailbox)
-        message = factories.MessageFactory(
-            thread=thread,
-            sender=sender,
-            is_unread=False,  # $seen
-            is_starred=True,  # $flagged
-            is_draft=True,  # $draft
-        )
+        message = factories.MessageFactory(thread=thread, sender=sender, is_draft=True)
+        access.read_at = message.created_at  # $seen
+        access.starred_at = timezone.now()  # $flagged
+        access.save()
 
         result = jmap_client.request(EmailGet(ids=[str(message.id)]))
 
@@ -439,16 +450,11 @@ class TestEmailSet:
         """Test updating email keywords via Email/set."""
         mailbox = factories.MailboxFactory(users_read=[user])
         thread = factories.ThreadFactory()
-        factories.ThreadAccessFactory(
+        access = factories.ThreadAccessFactory(
             mailbox=mailbox, thread=thread, role=enums.ThreadAccessRoleChoices.EDITOR
         )
         sender = factories.ContactFactory(mailbox=mailbox)
-        message = factories.MessageFactory(
-            thread=thread,
-            sender=sender,
-            is_unread=True,
-            is_starred=False,
-        )
+        message = factories.MessageFactory(thread=thread, sender=sender)
 
         result = jmap_client.request(
             EmailSet(
@@ -464,9 +470,30 @@ class TestEmailSet:
         assert result.data["updated"] is not None
         assert str(message.id) in result.data["updated"]
 
-        message.refresh_from_db()
-        assert message.is_unread is False
-        assert message.is_starred is True
+        access.refresh_from_db()
+        assert access.read_at == message.created_at
+        assert access.starred_at is not None
+
+    def test_unseen_moves_read_watermark_before_message(self, jmap_client, user):
+        """Unsetting $seen marks the message and newer ones unread, not older ones."""
+        mailbox = factories.MailboxFactory(users_read=[user])
+        thread = factories.ThreadFactory()
+        access = factories.ThreadAccessFactory(
+            mailbox=mailbox, thread=thread, role=enums.ThreadAccessRoleChoices.EDITOR
+        )
+        sender = factories.ContactFactory(mailbox=mailbox)
+        older = factories.MessageFactory(
+            thread=thread, sender=sender, created_at=timezone.now() - timedelta(hours=1)
+        )
+        newer = factories.MessageFactory(thread=thread, sender=sender)
+        access.read_at = newer.created_at
+        access.save()
+
+        jmap_client.request(EmailSet(update={str(newer.id): {"keywords/$seen": False}}))
+
+        result = jmap_client.request(EmailGet(ids=[str(older.id), str(newer.id)]))
+        seen = {e["id"]: e["keywords"].get("$seen", False) for e in result.list}
+        assert seen == {str(older.id): True, str(newer.id): False}
 
     def test_destroy_email(self, jmap_client, user):
         """Test destroying (trashing) an email via Email/set."""
@@ -478,15 +505,35 @@ class TestEmailSet:
         sender = factories.ContactFactory(mailbox=mailbox)
         message = factories.MessageFactory(thread=thread, sender=sender)
 
-        result = jmap_client.request(
-            EmailSet(destroy=[str(message.id)])
-        )
+        result = jmap_client.request(EmailSet(destroy=[str(message.id)]))
 
         assert result.data["destroyed"] is not None
         assert str(message.id) in result.data["destroyed"]
 
         message.refresh_from_db()
         assert message.is_trashed is True
+
+    def test_update_unknown_email_is_not_found(self, jmap_client):
+        """Updating an email that does not exist is a notFound SetError."""
+        fake_id = "00000000-0000-0000-0000-000000000000"
+
+        result = jmap_client.request(
+            EmailSet(update={fake_id: {"keywords/$seen": True}})
+        )
+
+        assert result.data["notUpdated"][fake_id]["type"] == "notFound"
+
+    @patch("core.api.jmap.methods.EmailSetMethod._create_email")
+    def test_unexpected_error_hides_details(self, mock_create, jmap_client):
+        """An unexpected exception is a serverFail that does not expose its text."""
+        mock_create.side_effect = RuntimeError("internal detail")
+
+        result = jmap_client.request(
+            EmailSet(create={"draft1": {"subject": "x"}}), raise_errors=False
+        )
+
+        assert result.method_name == "error"
+        assert result.data == {"type": "serverFail"}
 
 
 class TestEmailSubmission:
@@ -545,9 +592,7 @@ class TestEmailSubmission:
             mailbox=mailbox, thread=thread, role=enums.ThreadAccessRoleChoices.EDITOR
         )
         sender = factories.ContactFactory(mailbox=mailbox)
-        message = factories.MessageFactory(
-            thread=thread, sender=sender, is_draft=False
-        )
+        message = factories.MessageFactory(thread=thread, sender=sender, is_draft=False)
 
         result = jmap_client.request(
             EmailSubmissionSet(
@@ -599,6 +644,47 @@ class TestEmailSubmission:
 
         assert result.data["notCreated"] is not None
         assert "sub1" in result.data["notCreated"]
+
+    @patch("core.api.jmap.methods.send_message_task")
+    def test_on_success_update_applies_only_its_own_patch(
+        self, mock_send_task, jmap_client, user
+    ):
+        """onSuccessUpdateEmail applies the patch keyed by the submission's creation id."""
+        mailbox = factories.MailboxFactory(users_read=[user])
+        create_result = jmap_client.request(
+            EmailSet(
+                create={
+                    "draft1": {
+                        "mailboxIds": {str(mailbox.id): True},
+                        "subject": "Test",
+                        "to": [{"name": "R", "email": "r@example.com"}],
+                        "bodyValues": {"1": {"value": "body"}},
+                        "textBody": [{"partId": "1", "type": "text/plain"}],
+                    }
+                }
+            )
+        )
+        email_id = create_result.data["created"]["draft1"]["id"]
+
+        responses = jmap_client.request(
+            EmailSubmissionSet(
+                create={"sub1": {"emailId": email_id, "identityId": str(mailbox.id)}},
+                on_success_update_email={
+                    "#sub1": {"keywords/$seen": True},
+                    "#other": {"keywords/$flagged": True},
+                },
+            )
+        )
+
+        assert [r.method_name for r in responses] == [
+            "EmailSubmission/set",
+            "Email/set",
+        ]
+        access = models.ThreadAccess.objects.get(
+            mailbox=mailbox, thread__messages__id=email_id
+        )
+        assert access.read_at is not None
+        assert access.starred_at is None
 
 
 class TestIdentityGet:

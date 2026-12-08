@@ -2,11 +2,12 @@
 
 import json
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta
 from datetime import timezone as dt_timezone
 from typing import Any
 
-from django.db.models import OuterRef, Subquery, Value
+from django.db import transaction
+from django.db.models import F, OuterRef, Q, Subquery, Value
 from django.db.models.functions import Concat
 from django.utils import timezone
 
@@ -14,14 +15,28 @@ from core import models
 from core.mda.draft import create_draft
 from core.mda.outbound import prepare_outbound_message
 from core.mda.outbound_tasks import send_message_task
+from core.services.search.tasks import update_threads_mailbox_flags_task
 
 from .errors import (
     InvalidArgumentsError,
     InvalidResultReferenceError,
+    JMAPError,
+    NotFoundError,
     UnknownMethodError,
 )
 
 logger = logging.getLogger(__name__)
+
+
+def utc_date(value: datetime | None) -> str | None:
+    """Format a datetime as an RFC 8620 UTCDate: UTC, "Z", no zero fraction."""
+    if value is None:
+        return None
+    value = value.astimezone(dt_timezone.utc)
+    text = value.strftime("%Y-%m-%dT%H:%M:%S")
+    if value.microsecond:
+        text += f".{value.microsecond:06d}".rstrip("0")
+    return f"{text}Z"
 
 
 class MethodRegistry:
@@ -112,7 +127,7 @@ class BaseMethod:
         parts = path.strip("/").split("/")
         current = obj
 
-        for part in parts:
+        for i, part in enumerate(parts):
             if part == "*":
                 # Wildcard: extract from all items in list
                 if not isinstance(current, list):
@@ -120,14 +135,14 @@ class BaseMethod:
                         f"Cannot use '*' on non-list: {type(current)}"
                     )
                 # Return the remaining path applied to each item
-                remaining_parts = parts[parts.index(part) + 1 :]
+                remaining_parts = parts[i + 1 :]
                 if remaining_parts:
                     remaining_path = "/" + "/".join(remaining_parts)
                     return [
                         self._navigate_path(item, remaining_path) for item in current
                     ]
                 return current
-            elif isinstance(current, dict):
+            if isinstance(current, dict):
                 if part not in current:
                     raise InvalidResultReferenceError(f"Key not found: {part}")
                 current = current[part]
@@ -186,8 +201,9 @@ class MailboxQuery(BaseMethod):
                 full_email=Concat("local_part", Value("@"), "domain__name")
             ).filter(full_email__icontains=name_filter)
 
-        # Get IDs
+        # Get IDs; total counts every match, before pagination
         mailbox_ids = list(mailboxes.values_list("id", flat=True))
+        total = len(mailbox_ids)
 
         # Apply pagination
         if limit is not None:
@@ -201,7 +217,7 @@ class MailboxQuery(BaseMethod):
             "canCalculateChanges": False,
             "position": position,
             "ids": [str(mid) for mid in mailbox_ids],
-            "total": len(mailbox_ids),
+            "total": total,
         }
 
 
@@ -253,14 +269,17 @@ class MailboxGet(BaseMethod):
                 thread__accesses__mailbox=mailbox
             ).count(),
             "unreadEmails": models.Message.objects.filter(
-                thread__accesses__mailbox=mailbox, is_unread=True
-            ).count(),
+                thread__accesses__mailbox=mailbox
+            )
+            .with_read_state(mailbox.id)
+            .filter(_is_unread=True)
+            .count(),
             "totalThreads": models.Thread.objects.filter(
                 accesses__mailbox=mailbox
             ).count(),
-            "unreadThreads": models.Thread.objects.filter(
-                accesses__mailbox=mailbox, has_unread=True
-            ).count(),
+            "unreadThreads": models.ThreadAccess.objects.filter(mailbox=mailbox)
+            .filter(Q(read_at__isnull=True) | Q(thread__messaged_at__gt=F("read_at")))
+            .count(),
             "myRights": {
                 "mayReadItems": True,
                 "mayAddItems": True,
@@ -420,11 +439,18 @@ class EmailGet(BaseMethod):
             )
         )
 
-        # Build keywords from flags
+        # Read and starred state live on the user's ThreadAccess rows: a
+        # message is read when created at or before read_at, and starring
+        # applies to the whole thread.
+        accesses = list(
+            models.ThreadAccess.objects.filter(
+                thread=message.thread, mailbox__accesses__user=self.context.user
+            )
+        )
         keywords = {}
-        if not message.is_unread:
+        if any(a.read_at and message.created_at <= a.read_at for a in accesses):
             keywords["$seen"] = True
-        if message.is_starred:
+        if any(a.starred_at for a in accesses):
             keywords["$flagged"] = True
         if message.is_draft:
             keywords["$draft"] = True
@@ -452,10 +478,8 @@ class EmailGet(BaseMethod):
             "mailboxIds": {str(mid): True for mid in mailbox_ids},
             "keywords": keywords,
             "size": message.blob.size if message.blob else 0,
-            "receivedAt": (
-                message.created_at.isoformat() if message.created_at else None
-            ),
-            "sentAt": message.sent_at.isoformat() if message.sent_at else None,
+            "receivedAt": utc_date(message.created_at),
+            "sentAt": utc_date(message.sent_at),
             "from": (
                 [{"name": message.sender.name, "email": message.sender.email}]
                 if message.sender
@@ -535,33 +559,24 @@ class EmailSetMethod(BaseMethod):
         for creation_id, email_data in create.items():
             try:
                 created[creation_id] = self._create_email(email_data)
-            except Exception as e:
-                not_created[creation_id] = {
-                    "type": "invalidArguments",
-                    "description": str(e),
-                }
+            except JMAPError as e:
+                not_created[creation_id] = e.to_set_error()
 
         # --- update ---
         for email_id, patch in update.items():
             try:
                 self._update_email(email_id, patch)
                 updated[email_id] = None
-            except Exception as e:
-                not_updated[email_id] = {
-                    "type": "invalidArguments",
-                    "description": str(e),
-                }
+            except JMAPError as e:
+                not_updated[email_id] = e.to_set_error()
 
         # --- destroy ---
         for email_id in destroy:
             try:
                 self._destroy_email(email_id)
                 destroyed.append(email_id)
-            except Exception as e:
-                not_destroyed[email_id] = {
-                    "type": "invalidArguments",
-                    "description": str(e),
-                }
+            except JMAPError as e:
+                not_destroyed[email_id] = e.to_set_error()
 
         return {
             "accountId": account_id,
@@ -587,8 +602,8 @@ class EmailSetMethod(BaseMethod):
             mailbox = models.Mailbox.objects.get(
                 id=mailbox_id, accesses__user=self.context.user
             )
-        except models.Mailbox.DoesNotExist:
-            raise InvalidArgumentsError(f"Mailbox not found: {mailbox_id}")
+        except models.Mailbox.DoesNotExist as e:
+            raise InvalidArgumentsError(f"Mailbox not found: {mailbox_id}") from e
 
         # Extract fields
         subject = email_data.get("subject", "")
@@ -641,39 +656,42 @@ class EmailSetMethod(BaseMethod):
             thread__accesses__mailbox__accesses__user=self.context.user,
         ).first()
         if not message:
-            raise InvalidArgumentsError(f"Email not found: {email_id}")
+            raise NotFoundError(f"Email not found: {email_id}")
 
-        updated_fields = []
-
-        # Handle full keywords replacement
+        # Collect keyword changes from a full replacement or per-keyword patches
+        changes = {}
         if "keywords" in patch:
-            keywords = patch["keywords"]
-            is_seen = keywords.get("$seen", False)
-            is_flagged = keywords.get("$flagged", False)
-            is_draft = keywords.get("$draft", False)
-
-            message.is_unread = not is_seen
-            message.is_starred = is_flagged
-            message.is_draft = is_draft
-            updated_fields.extend(["is_unread", "is_starred", "is_draft"])
-
-        # Handle individual keyword patches (e.g. "keywords/$seen": True)
+            keywords = patch["keywords"] or {}
+            changes["$seen"] = bool(keywords.get("$seen"))
+            changes["$flagged"] = bool(keywords.get("$flagged"))
         for key, value in patch.items():
-            if key == "keywords/$seen":
-                message.is_unread = not value
-                if "is_unread" not in updated_fields:
-                    updated_fields.append("is_unread")
-            elif key == "keywords/$flagged":
-                message.is_starred = value
-                if "is_starred" not in updated_fields:
-                    updated_fields.append("is_starred")
-            elif key == "keywords/$draft":
-                message.is_draft = value
-                if "is_draft" not in updated_fields:
-                    updated_fields.append("is_draft")
+            if key in ("keywords/$seen", "keywords/$flagged"):
+                changes[key.removeprefix("keywords/")] = bool(value)
 
-        if updated_fields:
-            message.save(update_fields=updated_fields + ["updated_at"])
+        accesses = models.ThreadAccess.objects.filter(
+            thread=message.thread, mailbox__accesses__user=self.context.user
+        )
+        with transaction.atomic():
+            if "$seen" in changes:
+                # read_at is a per-thread watermark: reading a message marks it
+                # and older ones read, unreading it marks it and newer ones unread.
+                if changes["$seen"]:
+                    accesses.filter(
+                        Q(read_at__isnull=True) | Q(read_at__lt=message.created_at)
+                    ).update(read_at=message.created_at)
+                else:
+                    accesses.filter(read_at__gte=message.created_at).update(
+                        read_at=message.created_at - timedelta(microseconds=1)
+                    )
+            if "$flagged" in changes:
+                accesses.update(
+                    starred_at=timezone.now() if changes["$flagged"] else None
+                )
+            if changes:
+                thread_ids = [str(message.thread_id)]
+                transaction.on_commit(
+                    lambda: update_threads_mailbox_flags_task.delay(thread_ids)
+                )
 
     def _destroy_email(self, email_id: str) -> None:
         """Trash a message (sets is_trashed=True)."""
@@ -682,7 +700,7 @@ class EmailSetMethod(BaseMethod):
             thread__accesses__mailbox__accesses__user=self.context.user,
         ).first()
         if not message:
-            raise InvalidArgumentsError(f"Email not found: {email_id}")
+            raise NotFoundError(f"Email not found: {email_id}")
 
         message.is_trashed = True
         message.trashed_at = timezone.now()
@@ -714,14 +732,8 @@ class EmailSubmissionSetMethod(BaseMethod):
                     self._apply_on_success(
                         result["emailId"], creation_id, on_success_update
                     )
-            except Exception as e:
-                logger.exception(
-                    "Failed to create email submission %s: %s", creation_id, e
-                )
-                not_created[creation_id] = {
-                    "type": "invalidArguments",
-                    "description": str(e),
-                }
+            except JMAPError as e:
+                not_created[creation_id] = e.to_set_error()
 
         return {
             "accountId": account_id,
@@ -746,14 +758,18 @@ class EmailSubmissionSetMethod(BaseMethod):
             mailbox = models.Mailbox.objects.get(
                 id=identity_id, accesses__user=self.context.user
             )
-        except models.Mailbox.DoesNotExist:
-            raise InvalidArgumentsError(f"Identity not found: {identity_id}")
+        except models.Mailbox.DoesNotExist as e:
+            raise InvalidArgumentsError(f"Identity not found: {identity_id}") from e
 
         # Get the draft message
-        message = models.Message.objects.filter(
-            id=email_id,
-            thread__accesses__mailbox__accesses__user=self.context.user,
-        ).select_related("thread", "sender", "draft_blob", "signature").first()
+        message = (
+            models.Message.objects.filter(
+                id=email_id,
+                thread__accesses__mailbox__accesses__user=self.context.user,
+            )
+            .select_related("thread", "sender", "draft_blob", "signature")
+            .first()
+        )
         if not message:
             raise InvalidArgumentsError(f"Email not found: {email_id}")
         if not message.is_draft:
@@ -800,11 +816,13 @@ class EmailSubmissionSetMethod(BaseMethod):
         self, email_id: str, creation_id: str, on_success_update: dict
     ) -> None:
         """Apply onSuccessUpdateEmail patches as an implicit Email/set response."""
-        # Build the update map, replacing #emailSubmission/foo references with the email_id
-        update_map = {}
-        for ref_key, patch in on_success_update.items():
-            # ref_key is like "#emailSubmission/creation_id"
-            update_map[email_id] = patch
+        # Keys are an EmailSubmission id or "#" + its creation id (RFC 8621 §7.5)
+        patch = on_success_update.get(f"#{creation_id}")
+        if patch is None:
+            patch = on_success_update.get(email_id)
+        if patch is None:
+            return
+        update_map = {email_id: patch}
 
         # Execute the implicit Email/set
         implicit_args = {
@@ -816,9 +834,7 @@ class EmailSubmissionSetMethod(BaseMethod):
 
         # Add to implicit responses
         call_id = self.context.current_call_id
-        self.context.implicit_responses.append(
-            ["Email/set", result, call_id]
-        )
+        self.context.implicit_responses.append(["Email/set", result, call_id])
 
 
 # ---------- Identity Methods ----------
@@ -842,13 +858,15 @@ class IdentityGetMethod(BaseMethod):
         result_list = []
         for mailbox in mailboxes:
             full_email = f"{mailbox.local_part}@{mailbox.domain.name}"
-            result_list.append({
-                "id": str(mailbox.id),
-                "name": full_email,
-                "email": full_email,
-                "replyTo": None,
-                "mayDelete": False,
-            })
+            result_list.append(
+                {
+                    "id": str(mailbox.id),
+                    "name": full_email,
+                    "email": full_email,
+                    "replyTo": None,
+                    "mayDelete": False,
+                }
+            )
 
         found_ids = {str(m.id) for m in mailboxes}
         not_found = [mid for mid in (ids or []) if mid not in found_ids]

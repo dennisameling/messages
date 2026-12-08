@@ -148,9 +148,7 @@ class TestRecentThreadsWorkflow:
             sender=sender,
         )
         # Update created_at directly in DB (auto_now_add prevents setting it on create)
-        from core.models import Message
-
-        Message.objects.filter(id=recent_msg.id).update(
+        models.Message.objects.filter(id=recent_msg.id).update(
             created_at=timezone.now() - timedelta(days=2)
         )
         recent_msg.refresh_from_db()
@@ -166,7 +164,7 @@ class TestRecentThreadsWorkflow:
             thread=old_thread,
             sender=sender,
         )
-        Message.objects.filter(id=old_msg.id).update(
+        models.Message.objects.filter(id=old_msg.id).update(
             created_at=timezone.now() - timedelta(days=14)
         )
 
@@ -278,9 +276,7 @@ class TestSendWorkflow:
         identity_result = jmap_client.request(IdentityGet())
 
         assert len(identity_result.list) >= 1
-        identity = next(
-            i for i in identity_result.list if i["id"] == str(mailbox.id)
-        )
+        identity = next(i for i in identity_result.list if i["id"] == str(mailbox.id))
         identity_id = identity["id"]
         sender_email = identity["email"]
 
@@ -292,14 +288,10 @@ class TestSendWorkflow:
                         "mailboxIds": {identity_id: True},
                         "subject": "Workflow Test Email",
                         "from": [{"name": "Me", "email": sender_email}],
-                        "to": [
-                            {"name": "Recipient", "email": "recipient@example.com"}
-                        ],
+                        "to": [{"name": "Recipient", "email": "recipient@example.com"}],
                         "bodyValues": {
                             "text": {"value": "Hello from the workflow test!"},
-                            "html": {
-                                "value": "<p>Hello from the workflow test!</p>"
-                            },
+                            "html": {"value": "<p>Hello from the workflow test!</p>"},
                         },
                         "textBody": [{"partId": "text", "type": "text/plain"}],
                         "htmlBody": [{"partId": "html", "type": "text/html"}],

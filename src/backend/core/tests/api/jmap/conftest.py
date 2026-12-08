@@ -1,4 +1,5 @@
 """Fixtures for JMAP API tests."""
+# pylint: disable=redefined-outer-name
 
 from datetime import timedelta
 
@@ -75,6 +76,7 @@ class JMAPTestClient:
         self.account_id = account_id
         self.api_url = f"/api/{settings.API_VERSION}/jmap/"
         self.session_url = f"/api/{settings.API_VERSION}/jmap/session"
+        self._call_ids: list[str] = []
 
         # Authenticate the client
         self.api_client.force_authenticate(user=user)
@@ -318,8 +320,6 @@ class JMAPTestResponse:
 
 class JMAPTestError(Exception):
     """Exception raised when a JMAP method call fails."""
-
-    pass
 
 
 @pytest.fixture

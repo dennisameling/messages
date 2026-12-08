@@ -1,4 +1,5 @@
 """Tests for the JMAP session endpoint."""
+# pylint: disable=unused-argument
 
 from django.conf import settings
 
@@ -36,6 +37,23 @@ class TestJMAPSession:
         account = response.data["accounts"][str(user.id)]
         assert account["isPersonal"] is True
         assert "urn:ietf:params:jmap:mail" in account["accountCapabilities"]
+
+    def test_mail_and_submission_properties_are_per_account(
+        self, api_client, user, mailbox
+    ):
+        """Mail and submission list their properties on the account (RFC 8621)."""
+        api_client.force_authenticate(user=user)
+
+        response = api_client.get(f"/api/{settings.API_VERSION}/jmap/session")
+
+        capabilities = response.data["capabilities"]
+        assert capabilities["urn:ietf:params:jmap:mail"] == {}
+        assert capabilities["urn:ietf:params:jmap:submission"] == {}
+        account = response.data["accounts"][str(user.id)]["accountCapabilities"]
+        assert "maxSizeMailboxName" in account["urn:ietf:params:jmap:mail"]
+        assert "maxDelayedSend" in account["urn:ietf:params:jmap:submission"]
+        primary = response.data["primaryAccounts"]
+        assert primary["urn:ietf:params:jmap:submission"] == str(user.id)
 
     def test_session_returns_primary_account(self, api_client, user, mailbox):
         """Test that the session includes primary accounts."""
