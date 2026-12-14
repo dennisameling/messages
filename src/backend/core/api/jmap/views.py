@@ -7,6 +7,7 @@ from django.db import transaction
 from django.http import Http404, HttpResponse
 from django.utils.http import content_disposition_header
 
+from drf_spectacular.utils import extend_schema
 from rest_framework.parsers import JSONParser
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -77,6 +78,7 @@ class JMAPSessionView(APIView):
 
     permission_classes = [IsAuthenticated]
 
+    @extend_schema(exclude=True)
     def get(self, request):
         """Return the JMAP session object: an account per accessible mailbox."""
         user = request.user
@@ -111,6 +113,7 @@ class JMAPDownloadView(APIView):
 
     permission_classes = [IsAuthenticated]
 
+    @extend_schema(exclude=True)
     def get(self, request, account_id, blob_id, name):
         """Return the blob's bytes as the type the client asked for."""
         try:
@@ -145,6 +148,7 @@ class JMAPAPIView(APIView):
     permission_classes = [IsAuthenticated]
     parser_classes = [JSONParser]
 
+    @extend_schema(exclude=True)
     def post(self, request):
         """Process JMAP method calls."""
         try:
